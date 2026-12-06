@@ -181,7 +181,15 @@ func (r *ReconcileCephNVMeOFGateway) makeDeployment(nvmeof *cephv1.CephNVMeOFGat
 	gatewayConfigVol, gatewayConfigMount := gatewayConfigVolumeAndMount(configMapName)
 	encryptionKeyVol, encryptionKeyMount := encryptionKeyVolumeAndMount(nvmeof)
 
-	initContainer := r.createCephConfigInitContainer(nvmeof, daemonID, gatewayConfigMount, encryptionKeyMount)
+	initMounts := []v1.VolumeMount{gatewayConfigMount, encryptionKeyMount}
+	volumes := []v1.Volume{cephConfigVol, adminKeyringVolume(), gatewayConfigVol, encryptionKeyVol}
+	if mtlsEnabled(nvmeof) {
+		mtlsVol, mtlsMount := mtlsVolumeAndMount(nvmeof)
+		initMounts = append(initMounts, mtlsMount)
+		volumes = append(volumes, mtlsVol)
+	}
+
+	initContainer := r.createCephConfigInitContainer(nvmeof, daemonID, initMounts...)
 	daemonContainer, err := r.daemonContainer(nvmeof, cephConfigMount)
 	if err != nil {
 		return nil, err
@@ -195,13 +203,8 @@ func (r *ReconcileCephNVMeOFGateway) makeDeployment(nvmeof *cephv1.CephNVMeOFGat
 		Containers: []v1.Container{
 			daemonContainer,
 		},
-		RestartPolicy: v1.RestartPolicyAlways,
-		Volumes: []v1.Volume{
-			cephConfigVol,
-			adminKeyringVolume(),
-			gatewayConfigVol,
-			encryptionKeyVol,
-		},
+		RestartPolicy:      v1.RestartPolicyAlways,
+		Volumes:            volumes,
 		HostNetwork:        hostNetwork,
 		PriorityClassName:  nvmeof.Spec.PriorityClassName,
 		SecurityContext:    &v1.PodSecurityContext{},
@@ -286,7 +289,7 @@ func getDefaultNVMeOFPlacement() cephv1.Placement {
 // /etc/ceph/ceph.conf, copies the admin keyring and the encryption key, and copies nvmeof.conf
 // from the ConfigMap.
 // This is needed for the gateway to connect to the Ceph cluster.
-func (r *ReconcileCephNVMeOFGateway) createCephConfigInitContainer(nvmeof *cephv1.CephNVMeOFGateway, daemonID string, gatewayConfigMount, encryptionKeyMount v1.VolumeMount) v1.Container {
+func (r *ReconcileCephNVMeOFGateway) createCephConfigInitContainer(nvmeof *cephv1.CephNVMeOFGateway, daemonID string, mounts ...v1.VolumeMount) v1.Container {
 	_, cephConfigMount := controller.ConfGeneratedInPodVolumeAndMount()
 
 	cephImage := r.cephClusterSpec.CephVersion.Image
@@ -342,12 +345,10 @@ func (r *ReconcileCephNVMeOFGateway) createCephConfigInitContainer(nvmeof *cephv
 		},
 		Args: cephArgs,
 		Env:  envVars,
-		VolumeMounts: []v1.VolumeMount{
+		VolumeMounts: append([]v1.VolumeMount{
 			adminKeyringVolumeMount(),
 			cephConfigMount,
-			gatewayConfigMount,
-			encryptionKeyMount,
-		},
+		}, mounts...),
 		Resources: nvmeof.Spec.Resources,
 		SecurityContext: &v1.SecurityContext{
 			Privileged: &privileged,

@@ -321,6 +321,9 @@ func (r *ReconcileCephNVMeOFGateway) upCephNVMeOFGateway(cephNVMeOFGateway *ceph
 	if err := r.ensureEncryptionKeySecret(cephNVMeOFGateway); err != nil {
 		return err
 	}
+	if err := r.checkMTLSSecret(cephNVMeOFGateway); err != nil {
+		return err
+	}
 
 	for i := 0; i < cephNVMeOFGateway.Spec.Instances; i++ {
 		daemonID := k8sutil.IndexToName(i)
@@ -430,10 +433,10 @@ func getNVMeOFGatewayConfig(poolName, podName, podIP, anaGroup string, userConfi
 	if err != nil {
 		return "", errors.Wrap(err, "failed to create mtls section")
 	}
-	mtlsSection.Key("server_key").SetValue("./server.key")
-	mtlsSection.Key("client_key").SetValue("./client.key")
-	mtlsSection.Key("server_cert").SetValue("./server.crt")
-	mtlsSection.Key("client_cert").SetValue("./client.crt")
+	mtlsSection.Key("server_key").SetValue(mtlsDir + "/server.key")
+	mtlsSection.Key("client_key").SetValue(mtlsDir + "/client.key")
+	mtlsSection.Key("server_cert").SetValue(mtlsDir + "/server.crt")
+	mtlsSection.Key("client_cert").SetValue(mtlsDir + "/client.crt")
 
 	// Set default [spdk] section
 	spdkSection, err := cfg.NewSection("spdk")
