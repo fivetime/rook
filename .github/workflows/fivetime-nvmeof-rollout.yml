@@ -73,6 +73,8 @@ jobs:
             kubectl -n rook-ceph wait cephblockpool/builtin-nvmeof --for=jsonpath='{.status.phase}'=Ready --timeout=600s
 
       - name: rollout scenarios
+        env:
+          SCENARIOS: ${{ contains(github.ref_name, 'gateway-rollout') && 'A B' || contains(github.ref_name, 'gateway-auth') && 'C' || 'A B C' }}
         run: OUT=/tmp/nvmeof-rollout tests/scripts/fivetime-nvmeof-rollout-test.sh
 
       - name: upload samples

@@ -175,7 +175,70 @@ PY
   log "B: PASS - one gateway at a time, all $n converged"
 }
 
-scenario_a || result=1
-scenario_b || result=1
+# ---------------------------------------------------------------- C
+# hostNetwork so the gateway listens on the node IP, which goes in the
+# server certificate.
+scenario_c() {
+  local cr=auth group=group-auth sub=nqn.2016-06.io.spdk:fivetime-auth
+  local node_ip; node_ip=$(kubectl get nodes -o jsonpath='{.items[0].status.addresses[?(@.type=="InternalIP")].address}')
+  log "C: DH-HMAC-CHAP host key and gRPC mutual TLS (node $node_ip)"
+  local d; d=$(mktemp -d)  # throwaway test certificates, kept out of the uploaded artifact
+  for n in server client; do
+    local san=""; [ $n = server ] && san="-addext subjectAltName=IP:$node_ip"
+    openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -days 2 \
+      -subj "/CN=nvmeof-$n" -addext "basicConstraints=critical,CA:TRUE" $san \
+      -keyout "$d/$n.key" -out "$d/$n.crt" 2>/dev/null
+  done
+  kubectl -n "$NS" create secret generic rook-ceph-nvmeof-$cr-mtls \
+    --from-file="$d/server.key" --from-file="$d/server.crt" --from-file="$d/client.key" --from-file="$d/client.crt"
+  kubectl apply -f - <<YAML
+apiVersion: ceph.rook.io/v1
+kind: CephNVMeOFGateway
+metadata:
+  name: $cr
+  namespace: $NS
+spec:
+  group: $group
+  instances: 1
+  hostNetwork: true
+  nvmeofConfig:
+    gateway:
+      enable_auth: "True"
+YAML
+  local end=$((SECONDS+600))
+  until [ "$(kubectl -n "$NS" get pods -l "app=rook-ceph-nvmeof,app.kubernetes.io/part-of=$cr" -o jsonpath='{.items[*].status.containerStatuses[*].ready}')" = true ]; do
+    [ $SECONDS -ge $end ] && { log "C: FAIL - gateway with enable_auth never became ready"; dump $cr $group; return 1; }
+    sleep 5
+  done
+  local pod; pod=$(kubectl -n "$NS" get pods -l "app=rook-ceph-nvmeof,app.kubernetes.io/part-of=$cr" -o name | head -1)
+  local tls="--server-cert /etc/ceph/mtls/server.crt --client-key /etc/ceph/mtls/client.key --client-cert /etc/ceph/mtls/client.crt"
+  cli() { kubectl -n "$NS" exec "$pod" -c nvmeof-gateway -- sh -c "cd /src && python3 -m control.cli --server-address $node_ip --server-port 5500 $*"; }
+  # the gateway may still be starting its gRPC server
+  end=$((SECONDS+300))
+  until cli "$tls" subsystem list >/dev/null 2>&1; do
+    [ $SECONDS -ge $end ] && { log "C: FAIL - no gRPC answer with the client certificate"; cli "$tls" subsystem list; dump $cr $group; return 1; }
+    sleep 5
+  done
+  local fail=0
+  if cli subsystem list >/dev/null 2>&1; then log "C: FAIL - plaintext gRPC was accepted"; fail=1; else log "C: plaintext gRPC refused"; fi
+  if kubectl -n "$NS" logs "$pod" -c nvmeof-gateway | grep -q "No valid encryption key file"; then
+    log "C: FAIL - gateway has no encryption key"; fail=1
+  fi
+  local key; key=$(python3 -c 'import os,base64,zlib,struct;k=os.urandom(32);print("DHHC-1:00:"+base64.b64encode(k+struct.pack("<I",zlib.crc32(k))).decode()+":")')
+  cli "$tls" subsystem add --subsystem $sub --no-group-append || { log "C: FAIL - subsystem add"; fail=1; }
+  local out; out=$(cli "$tls" host add --subsystem $sub --host-nqn nqn.2014-08.org.nvmexpress:uuid:00000000-0000-4000-8000-000000000001 --dhchap-key "$key" 2>&1)
+  echo "$out"
+  if echo "$out" | grep -qi "fail\|error\|ENOKEY"; then log "C: FAIL - host add with a DH-HMAC-CHAP key"; fail=1; else log "C: host with DH-HMAC-CHAP key added"; fi
+  cli "$tls" --format json host list --subsystem $sub | grep -q '"use_dhchap": true' || { log "C: FAIL - host not listed with dhchap"; fail=1; }
+  [ $fail = 0 ] && log "C: PASS" || { dump $cr $group; return 1; }
+}
+
+for s in ${SCENARIOS:-A B C}; do
+  case $s in
+    A) scenario_a || result=1 ;;
+    B) scenario_b || result=1 ;;
+    C) scenario_c || result=1 ;;
+  esac
+done
 [ $result = 0 ] && log "ALL PASS" || log "SOME SCENARIOS FAILED"
 exit $result
