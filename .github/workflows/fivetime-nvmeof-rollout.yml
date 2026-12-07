@@ -26,6 +26,11 @@ jobs:
         with:
           fetch-depth: 0
 
+      # The build derives its version from git describe; a fork has no
+      # upstream tags, which makes helm reject the chart version.
+      - name: fetch upstream tags
+        run: git fetch --tags --force https://github.com/rook/rook.git 'refs/tags/v1.*:refs/tags/v1.*'
+
       - name: setup cluster resources
         uses: ./.github/workflows/integration-test-setup-cluster-resources
         with:
@@ -33,6 +38,10 @@ jobs:
 
       - name: set Ceph version in CephCluster manifest
         run: tests/scripts/github-action-helper.sh replace_ceph_image "deploy/examples/cluster-test.yaml" "quay.io/ceph/ceph:v20"
+
+      # Besides validating, this creates crds.yaml, common.yaml and csi-operator.yaml.
+      - name: validate-yaml
+        run: tests/scripts/github-action-helper.sh validate_yaml
 
       - name: use local disk and create partitions for osds
         run: |
@@ -73,6 +82,8 @@ jobs:
             kubectl -n rook-ceph wait cephblockpool/builtin-nvmeof --for=jsonpath='{.status.phase}'=Ready --timeout=600s
 
       - name: rollout scenarios
+        env:
+          SCENARIOS: ${{ contains(github.ref_name, 'gateway-rollout') && 'A B' || contains(github.ref_name, 'gateway-auth') && 'C' || 'A B C' }}
         run: OUT=/tmp/nvmeof-rollout tests/scripts/fivetime-nvmeof-rollout-test.sh
 
       - name: upload samples
