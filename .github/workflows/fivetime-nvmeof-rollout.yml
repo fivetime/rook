@@ -1,0 +1,90 @@
+# Fork-only (fivetime/rook): runs the NVMe-oF gateway rollout scenarios on a
+# kind cluster with a real Ceph, for the branches being prepared for upstream
+# and for an unpatched baseline. Not part of anything sent upstream.
+name: fivetime nvmeof rollout
+on:
+  push:
+    branches:
+      - "upstream/nvmeof-**"
+      - "test/nvmeof-**"
+  workflow_dispatch:
+
+defaults:
+  run:
+    shell: bash --noprofile --norc -eo pipefail -x {0}
+
+permissions:
+  contents: read
+
+jobs:
+  rollout:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 120
+    steps:
+      - name: checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+
+      - name: setup cluster resources
+        uses: ./.github/workflows/integration-test-setup-cluster-resources
+        with:
+          kubernetes-version: v1.37.0
+
+      - name: set Ceph version in CephCluster manifest
+        run: tests/scripts/github-action-helper.sh replace_ceph_image "deploy/examples/cluster-test.yaml" "quay.io/ceph/ceph:v20"
+
+      - name: use local disk and create partitions for osds
+        run: |
+          tests/scripts/github-action-helper.sh use_local_disk
+          tests/scripts/github-action-helper.sh create_partitions_for_osds
+
+      - name: deploy cluster
+        run: |
+          tests/scripts/github-action-helper.sh deploy_manifest_with_local_build "deploy/examples/operator.yaml"
+          BLOCK="$(tests/scripts/github-action-helper.sh find_extra_block_dev)"
+          export BLOCK
+          yq w -i -d0 deploy/examples/cluster-test.yaml spec.storage.deviceFilter "${BLOCK}"
+          kubectl create -f deploy/examples/cluster-test.yaml
+          tests/scripts/github-action-helper.sh deploy_toolbox
+
+      - name: wait for prepare pod
+        run: tests/scripts/github-action-helper.sh wait_for_prepare_pod 2
+
+      - name: wait for ceph to be ready
+        run: tests/scripts/github-action-helper.sh wait_for_ceph_to_be_ready osd 2
+
+      - name: create the .nvmeof pool
+        run: |
+          kubectl create -f - <<'YAML'
+          apiVersion: ceph.rook.io/v1
+          kind: CephBlockPool
+          metadata:
+            name: builtin-nvmeof
+            namespace: rook-ceph
+          spec:
+            name: .nvmeof
+            failureDomain: osd
+            replicated:
+              size: 1
+              requireSafeReplicaSize: false
+          YAML
+          tests/scripts/github-action-helper.sh wait_for cephblockpool builtin-nvmeof rook-ceph 600 || \
+            kubectl -n rook-ceph wait cephblockpool/builtin-nvmeof --for=jsonpath='{.status.phase}'=Ready --timeout=600s
+
+      - name: rollout scenarios
+        run: OUT=/tmp/nvmeof-rollout tests/scripts/fivetime-nvmeof-rollout-test.sh
+
+      - name: upload samples
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: nvmeof-rollout-samples
+          path: /tmp/nvmeof-rollout
+          if-no-files-found: ignore
+
+      - name: collect common logs
+        if: always()
+        uses: ./.github/workflows/collect-logs
+        with:
+          name: nvmeof-rollout
