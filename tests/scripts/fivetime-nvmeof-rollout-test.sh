@@ -51,8 +51,10 @@ sys.exit(0 if ok else 1)' "$2"
 
 wait_converged() { # group count timeout
   local end=$((SECONDS+$3))
+  local last=0
   until converged "$1" "$2"; do
     [ $SECONDS -ge $end ] && { log "group $1 did not converge"; gwmap "$1"; return 1; }
+    [ $((SECONDS-last)) -ge 60 ] && { last=$SECONDS; log "waiting for group $1:"; gwmap "$1" | grep -E '"gw-id"|Availability|ana states' || true; }
     sleep 5
   done
 }
@@ -74,7 +76,40 @@ dump() { # cr group
   kubectl -n "$NS" get deploy -l "app=rook-ceph-nvmeof,app.kubernetes.io/part-of=$1" -o custom-columns=N:.metadata.name,STRATEGY:.spec.strategy.type,UPD:.status.updatedReplicas,READY:.status.readyReplicas || true
   kubectl -n "$NS" describe pods -l "app=rook-ceph-nvmeof,app.kubernetes.io/part-of=$1" | grep -A8 "^Events" || true
   gwmap "$2" || true
+  local p
+  for p in $(kubectl -n "$NS" get pods -l "app=rook-ceph-nvmeof,app.kubernetes.io/part-of=$1" -o name); do
+    echo "--- $p (previous)"; kubectl -n "$NS" logs "$p" -c nvmeof-gateway --previous --tail=40 2>/dev/null || true
+    echo "--- $p"; kubectl -n "$NS" logs "$p" -c nvmeof-gateway --tail=40 2>/dev/null || true
+  done
   kubectl -n "$NS" logs deploy/rook-ceph-operator --tail=80 | grep -i nvmeof || true
+}
+
+# Scenarios share one node: a gateway left behind by a failed scenario keeps
+# its host ports and the next scenario's pods stay Pending.
+cleanup() {
+  kubectl -n "$NS" delete cephnvmeofgateway --all --wait=true --timeout=300s || true
+  local end=$((SECONDS+300))
+  while kubectl -n "$NS" get pods -l app=rook-ceph-nvmeof -o name | grep -q .; do
+    [ $SECONDS -ge $end ] && { kubectl -n "$NS" delete pods -l app=rook-ceph-nvmeof --force --grace-period=0 || true; break; }
+    sleep 5
+  done
+}
+
+# The mon keeps a gateway CREATED until it serves a subsystem with a listener
+# (NVMeofGwMon "No-subsystems" / "No-listeners"), so give the group one with
+# auto listeners: each gateway listens on its own pod or node address, which
+# also survives the new pod IP after a restart. Gateways of a group share
+# their state, one call is enough.
+add_subsystem() { # cr group [extra cli args]
+  local cr=$1 group=$2; shift 2
+  local pod ip end=$((SECONDS+300))
+  pod=$(kubectl -n "$NS" get pods -l "app=rook-ceph-nvmeof,app.kubernetes.io/part-of=$cr" -o name | head -1)
+  ip=$(kubectl -n "$NS" get "$pod" -o jsonpath='{.status.podIP}')
+  until kubectl -n "$NS" exec "$pod" -c nvmeof-gateway -- sh -c \
+      "cd /src && python3 -m control.cli --server-address $ip --server-port 5500 $* subsystem add --subsystem nqn.2016-06.io.spdk:fivetime-$cr --no-group-append --network-mask 10.0.0.0/8 172.16.0.0/12" 2>&1 | tee /dev/stderr | grep -q "Successful\|already exists"; do
+    [ $SECONDS -ge $end ] && { log "could not add a subsystem to $cr"; return 1; }
+    sleep 5
+  done
 }
 
 # ---------------------------------------------------------------- A
@@ -87,6 +122,7 @@ scenario_a() {
     [ $SECONDS -ge $end ] && { log "A: gateway never came up"; dump $cr $group; return 1; }
     sleep 5
   done
+  add_subsystem $cr $group || { dump $cr $group; return 1; }
   wait_converged $group 1 600 || { dump $cr $group; return 1; }
   log "A: gateway up, changing the pod template"
   apply_cr $cr $group 1 true 2
@@ -119,6 +155,7 @@ scenario_b() {
     [ $SECONDS -ge $end ] && { log "B: gateways never came up"; dump $cr $group; return 1; }
     sleep 5
   done
+  add_subsystem $cr $group || { dump $cr $group; return 1; }
   wait_converged $group $n 900 || { dump $cr $group; return 1; }
   log "B: $n gateways converged, changing the pod template"
 
@@ -126,13 +163,14 @@ scenario_b() {
   local samples=$OUT/b-samples.jsonl
   : > "$samples"
   ( while true; do
-      pods=$(kubectl -n "$NS" get pods -l "app=rook-ceph-nvmeof,app.kubernetes.io/part-of=$cr" -o json 2>/dev/null)
-      map=$(gwmap $group)
-      python3 - "$pods" "$map" >> "$samples" <<'PY'
+      # pod JSON can exceed the argument size limit, pass it through files
+      kubectl -n "$NS" get pods -l "app=rook-ceph-nvmeof,app.kubernetes.io/part-of=$cr" -o json > "$OUT/b-pods.json" 2>/dev/null
+      gwmap $group > "$OUT/b-map.json"
+      python3 - "$OUT/b-pods.json" "$OUT/b-map.json" >> "$samples" <<'PY'
 import json,sys,time
-try: pods=json.loads(sys.argv[1])["items"]
+try: pods=json.load(open(sys.argv[1]))["items"]
 except Exception: pods=[]
-try: gws=json.loads(sys.argv[2]).get("Created Gateways:",[])
+try: gws=json.load(open(sys.argv[2])).get("Created Gateways:",[])
 except Exception: gws=None
 ready={}
 for p in pods:
@@ -229,7 +267,8 @@ YAML
   local out; out=$(cli "$tls" host add --subsystem $sub --host-nqn nqn.2014-08.org.nvmexpress:uuid:00000000-0000-4000-8000-000000000001 --dhchap-key "$key" 2>&1)
   echo "$out"
   if echo "$out" | grep -qi "fail\|error\|ENOKEY"; then log "C: FAIL - host add with a DH-HMAC-CHAP key"; fail=1; else log "C: host with DH-HMAC-CHAP key added"; fi
-  cli "$tls" --format json host list --subsystem $sub | grep -q '"use_dhchap": true' || { log "C: FAIL - host not listed with dhchap"; fail=1; }
+  # the CLI prints --format json output on stderr
+  cli "$tls" --format json host list --subsystem $sub 2>&1 | grep -q '"use_dhchap": true' || { log "C: FAIL - host not listed with dhchap"; fail=1; }
   [ $fail = 0 ] && log "C: PASS" || { dump $cr $group; return 1; }
 }
 
@@ -239,6 +278,7 @@ for s in ${SCENARIOS:-A B C}; do
     B) scenario_b || result=1 ;;
     C) scenario_c || result=1 ;;
   esac
+  cleanup
 done
 [ $result = 0 ] && log "ALL PASS" || log "SOME SCENARIOS FAILED"
 exit $result
