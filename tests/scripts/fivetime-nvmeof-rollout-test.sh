@@ -269,7 +269,68 @@ YAML
   if echo "$out" | grep -qi "fail\|error\|ENOKEY"; then log "C: FAIL - host add with a DH-HMAC-CHAP key"; fail=1; else log "C: host with DH-HMAC-CHAP key added"; fi
   # the CLI prints --format json output on stderr
   cli "$tls" --format json host list --subsystem $sub 2>&1 | grep -q '"use_dhchap": true' || { log "C: FAIL - host not listed with dhchap"; fail=1; }
-  [ $fail = 0 ] && log "C: PASS" || { dump $cr $group; return 1; }
+  [ $fail = 0 ] || { dump $cr $group; return 1; }
+
+  # The encryption key is per gateway group.
+  local ek=rook-ceph-nvmeof-group-$group-encryption-key
+  if [ "$(kubectl -n "$NS" get secret $ek -o jsonpath='{.metadata.annotations.ceph\.rook\.io/nvmeof-group}')" = $group ]; then
+    log "C: encryption key secret $ek found"
+  else
+    log "C: FAIL - no encryption key secret $ek"; kubectl -n "$NS" get secrets; dump $cr $group; return 1
+  fi
+
+  # wait_new_pod <old pod> <why>: a different pod becomes ready and answers with the client certificate.
+  wait_new_pod() {
+    local old=$1 why=$2 end=$((SECONDS+600))
+    while :; do
+      pod=$(kubectl -n "$NS" get pods -l "app=rook-ceph-nvmeof,app.kubernetes.io/part-of=$cr" -o name | head -1)
+      if [ -n "$pod" ] && [ "$pod" != "$old" ] && [ "$(kubectl -n "$NS" get pods -l "app=rook-ceph-nvmeof,app.kubernetes.io/part-of=$cr" -o name | wc -l)" = 1 ] \
+        && cli "$tls" subsystem list >/dev/null 2>&1; then
+        log "C: $why: $old replaced by $pod, which answers with the client certificate"; return 0
+      fi
+      [ $SECONDS -ge $end ] && { log "C: FAIL - $why: no new gateway answering"; dump $cr $group; return 1; }
+      sleep 5
+    done
+  }
+  dhchap_still_listed() {
+    if cli "$tls" --format json host list --subsystem $sub 2>&1 | grep -q '"use_dhchap": true'; then
+      log "C: $1: host still listed with its DH-HMAC-CHAP key"
+    else
+      log "C: FAIL - $1: host key lost"; cli "$tls" --format json host list --subsystem $sub; dump $cr $group; return 1
+    fi
+  }
+
+  # Renewed certificates are rolled out without touching the CR.
+  local old=$pod
+  local hash0; hash0=$(kubectl -n "$NS" get deploy -l "app=rook-ceph-nvmeof,app.kubernetes.io/part-of=$cr" -o jsonpath='{.items[0].spec.template.metadata.annotations.mtls-hash}')
+  for n in server client; do
+    local san=""; [ $n = server ] && san="-addext subjectAltName=IP:$node_ip"
+    openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -days 2 \
+      -subj "/CN=nvmeof-$n-renewed" -addext "basicConstraints=critical,CA:TRUE" $san \
+      -keyout "$d/$n.key" -out "$d/$n.crt" 2>/dev/null
+  done
+  kubectl -n "$NS" create secret generic rook-ceph-nvmeof-$cr-mtls --dry-run=client -o yaml \
+    --from-file="$d/server.key" --from-file="$d/server.crt" --from-file="$d/client.key" --from-file="$d/client.crt" | kubectl apply -f -
+  wait_new_pod "$old" "renewed certificates" || return 1
+  local hash1; hash1=$(kubectl -n "$NS" get deploy -l "app=rook-ceph-nvmeof,app.kubernetes.io/part-of=$cr" -o jsonpath='{.items[0].spec.template.metadata.annotations.mtls-hash}')
+  log "C: mtls-hash $hash0 -> $hash1"
+  [ -n "$hash0" ] && [ "$hash0" != "$hash1" ] || { log "C: FAIL - mtls-hash did not change"; return 1; }
+  kubectl -n "$NS" exec "$pod" -c nvmeof-gateway -- grep -q . /etc/ceph/mtls/server.crt
+  [ "$(kubectl -n "$NS" exec "$pod" -c nvmeof-gateway -- cat /etc/ceph/mtls/server.crt)" = "$(cat "$d/server.crt")" ] \
+    || { log "C: FAIL - the new pod does not have the renewed certificate"; return 1; }
+  dhchap_still_listed "after the restart" || return 1
+
+  # enable_auth from a configMapRef ConfigMap, with nvmeofConfig gone, still mounts the certificates.
+  old=$pod
+  kubectl -n "$NS" get configmap rook-ceph-nvmeof-$cr-a-config -o jsonpath='{.data.config}' > "$d/nvmeof.conf"
+  grep -iq '^enable_auth *= *true' "$d/nvmeof.conf" || { log "C: FAIL - generated config has no enable_auth"; cat "$d/nvmeof.conf"; return 1; }
+  kubectl -n "$NS" create configmap $cr-user-config --from-file=config="$d/nvmeof.conf"
+  kubectl -n "$NS" patch cephnvmeofgateway $cr --type merge -p "{\"spec\":{\"nvmeofConfig\":null,\"configMapRef\":\"$cr-user-config\"}}"
+  wait_new_pod "$old" "configMapRef with enable_auth" || return 1
+  kubectl -n "$NS" get deploy -l "app=rook-ceph-nvmeof,app.kubernetes.io/part-of=$cr" -o jsonpath='{.items[0].spec.template.spec.volumes[*].configMap.name}' | grep -q "$cr-user-config" \
+    || { log "C: FAIL - deployment does not use the configMapRef ConfigMap"; return 1; }
+  dhchap_still_listed "with configMapRef" || return 1
+  log "C: PASS"
 }
 
 for s in ${SCENARIOS:-A B C}; do
