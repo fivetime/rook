@@ -9,7 +9,7 @@ name: fivetime rook image
 
 on:
   push:
-    branches: ["v1.20.6-fivetime"]
+    branches: ["v1.21.4-fivetime"]
     paths:
       - "cmd/**"
       - "pkg/**"
@@ -21,7 +21,7 @@ on:
     inputs:
       base_image:
         description: "Upstream image to overlay, pinned by digest"
-        default: "docker.io/rook/ceph:v1.20.6@sha256:d84289c8df92b439d56754b0af6309d0ee81a17c001e48cce525c6d495774cf9"
+        default: "docker.io/rook/ceph:v1.21.4@sha256:d31dd93b3a2d5c8132398b7f946fb9e9b5683d7e5bd72335ee6eb28dd9e6e3a4"
       push:
         description: "Push to ghcr.io"
         type: boolean
@@ -49,13 +49,13 @@ jobs:
         run: |
           set -eu
           base="${{ inputs.base_image }}"
-          [ -n "$base" ] || base="docker.io/rook/ceph:v1.20.6@sha256:d84289c8df92b439d56754b0af6309d0ee81a17c001e48cce525c6d495774cf9"
+          [ -n "$base" ] || base="docker.io/rook/ceph:v1.21.4@sha256:d31dd93b3a2d5c8132398b7f946fb9e9b5683d7e5bd72335ee6eb28dd9e6e3a4"
           case "$base" in
             *@sha256:*) ;;
             *) echo "::error::base_image must be pinned by digest, got ${base}"; exit 1 ;;
           esac
-          ref="${base%@*}"                       # docker.io/rook/ceph:v1.20.6
-          ver="${ref##*:}"                       # v1.20.6
+          ref="${base%@*}"                       # docker.io/rook/ceph:v1.21.4
+          ver="${ref##*:}"                       # v1.21.4
           sha="$(git rev-parse --short=12 HEAD)"
           image="ghcr.io/${{ github.repository_owner }}/rook-ceph"
           push=true
