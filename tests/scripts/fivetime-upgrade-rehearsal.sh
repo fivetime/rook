@@ -416,6 +416,16 @@ omap_sum() { tools rados -p "$1" listomapvals $STATE_OBJ | md5sum | cut -d' ' -f
 kubectl -n "$NS" scale deploy/rook-ceph-operator --replicas=0
 kubectl -n "$NS" wait --for=delete pod -l app=rook-ceph-operator --timeout=180s || true
 GWDEPLOYS=$(kubectl -n "$NS" get deploy -l "app=rook-ceph-nvmeof,app.kubernetes.io/part-of=$CR" -o name)
+# An initiator stays connected through the move, the way a host with a mounted
+# volume would: long controller loss timeout, one write a second.
+cl "nvme connect -t tcp -a $NODE_IP -s 4420 -n $SUB --hostnqn $HOST_PLAIN --hostid $HOSTID_PLAIN --ctrl-loss-tmo 1800 --reconnect-delay 5" || die "nvme connect before the move"
+sleep 5
+DEV=$(cl "for s in /sys/class/nvme-subsystem/*; do [ \"\$(cat \$s/subsysnqn)\" = $SUB ] && ls \$s | grep -E '^nvme[0-9]+n[0-9]+\$' | head -1; done")
+[ -n "$DEV" ] || die "no device before the move"
+cl "m=\$(cat /sys/block/$DEV/dev); rm -f /dev/qosdev; mknod /dev/qosdev b \${m%:*} \${m#*:}"
+cl "rm -f /tmp/io.log; nohup sh -c 'while :; do if dd if=/dev/zero of=/dev/qosdev bs=1M count=1 seek=700 oflag=direct 2>/dev/null; then echo ok \$(date +%s); else echo ERR \$(date +%s); fi >> /tmp/io.log; sleep 1; done' >/dev/null 2>&1 &"
+sleep 10
+[ "$(cl "grep -c ok /tmp/io.log")" -ge 5 ] || die "the writer does not write before the move"
 T0=$SECONDS
 kubectl -n "$NS" scale $GWDEPLOYS --replicas=0 || die "stopping the gateways"
 kubectl -n "$NS" wait --for=delete pod -l "app=rook-ceph-nvmeof,app.kubernetes.io/part-of=$CR" --timeout=300s || die "gateway pods did not stop"
@@ -438,6 +448,23 @@ STATE_POOL=.nvmeof OTHER_POOL=$OLD_POOL
 wait_for 900 "gateway deployment on pool .nvmeof" sh -c "kubectl -n $NS get deploy -l app=rook-ceph-nvmeof,app.kubernetes.io/part-of=$CR -o jsonpath='{.items[0].spec.template.spec.containers[0].env[?(@.name==\"POOL_NAME\")].value}' | grep -qx .nvmeof"
 wait_for 900 "gateway AVAILABLE under .nvmeof" gw_available
 log "gateways were down for about $((SECONDS-T0))s"
+# the connected initiator must resume by itself
+N0=$(cl "grep -c ok /tmp/io.log")
+wait_for 600 "the connected initiator writing again" sh -c "[ \"\$(kubectl -n $NS exec nvme-client -- grep -c ok /tmp/io.log)\" -gt $((N0+5)) ]"
+cl "pkill -f io.log ; true" >/dev/null 2>&1 || true
+cl "cat /tmp/io.log" > "$OUT/migrate-io.log"
+python3 - "$OUT/migrate-io.log" <<'PY' || die "the connected initiator saw I/O errors across the move"
+import sys
+rows=[l.split() for l in open(sys.argv[1]) if l.strip()]
+ok=[int(t) for k,t in rows if k=="ok"]; err=[t for k,t in rows if k=="ERR"]
+gap=max(b-a for a,b in zip(ok,ok[1:]))
+print("writer: %d writes, %d errors, longest pause %ds" % (len(ok), len(err), gap))
+sys.exit(1 if err else 0)
+PY
+cl "nvme list-subsys" | grep -E "traddr|$SUB" | head -4
+m=$(md5_dev); [ "$m" = "$MD5" ] || die "data changed across the move for the connected initiator: $m"
+log "connected initiator resumed without errors, data intact"
+disconnect_all
 tools ceph nvme-gw show .nvmeof $GROUP | grep -E '"gw-id"|anagrp-id|Availability|ana states'
 sleep 20
 check_state migrated
