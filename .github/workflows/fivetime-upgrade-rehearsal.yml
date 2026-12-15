@@ -1,0 +1,96 @@
+# Fork-only (fivetime/rook): rehearses the production upgrade on a real Ceph
+# cluster. See tests/scripts/fivetime-upgrade-rehearsal.sh.
+name: fivetime upgrade rehearsal
+
+on:
+  push:
+    branches: ["test/upgrade-*"]
+  workflow_dispatch:
+    inputs:
+      new_rook_image:
+        description: "Operator image to upgrade to"
+        default: ""
+      new_ceph_image:
+        description: "Ceph image to upgrade to"
+        default: ""
+
+defaults:
+  run:
+    shell: bash --noprofile --norc -eo pipefail -x {0}
+
+permissions:
+  contents: read
+
+env:
+  OLD_REF: v1.20.6-fivetime
+  OLD_ROOK_IMAGE: ghcr.io/fivetime/rook-ceph:v1.20.6-fivetime-1942ceca8533
+  OLD_CEPH_IMAGE: ghcr.io/fivetime/ceph:v20.2.4-fivetime-201f4994d34f
+  NEW_ROOK_IMAGE: ${{ inputs.new_rook_image || 'ghcr.io/fivetime/rook-ceph:v1.21.4-fivetime-8ae56bdb7666' }}
+  NEW_CEPH_IMAGE: ${{ inputs.new_ceph_image || 'ghcr.io/fivetime/ceph:v20.2.5-fivetime-472d7bea8c8e' }}
+
+jobs:
+  rehearsal:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 150
+    steps:
+      - name: checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+
+      - name: fetch upstream tags
+        run: git fetch --tags --force https://github.com/rook/rook.git 'refs/tags/v1.*:refs/tags/v1.*'
+
+      - name: setup cluster resources
+        uses: ./.github/workflows/integration-test-setup-cluster-resources
+        with:
+          kubernetes-version: v1.37.0
+
+      - name: old manifests
+        run: |
+          git fetch origin "$OLD_REF"
+          mkdir -p /tmp/old
+          for f in crds common csi-operator operator cluster-test toolbox; do
+            git show "FETCH_HEAD:deploy/examples/$f.yaml" > "/tmp/old/$f.yaml"
+          done
+          sed -i "s|image: docker.io/rook/ceph:.*|image: $OLD_ROOK_IMAGE|; s|ROOK_LOG_LEVEL:.*|ROOK_LOG_LEVEL: DEBUG|" /tmp/old/operator.yaml
+          sed -i "s|image: .*ceph/ceph:.*|image: $OLD_CEPH_IMAGE|" /tmp/old/cluster-test.yaml
+          # production runs the rook and nfs mgr modules
+          yq w -i -d0 /tmp/old/cluster-test.yaml 'spec.mgr.modules[0].enabled' true
+          yq w -i -d0 /tmp/old/cluster-test.yaml 'spec.mgr.modules[1].name' nfs
+          yq w -i -d0 /tmp/old/cluster-test.yaml 'spec.mgr.modules[1].enabled' true
+          grep -n 'image:' /tmp/old/operator.yaml /tmp/old/cluster-test.yaml
+          yq r -d0 /tmp/old/cluster-test.yaml spec.mgr
+
+      - name: use local disk and create partitions for osds
+        run: |
+          tests/scripts/github-action-helper.sh use_local_disk
+          tests/scripts/github-action-helper.sh create_partitions_for_osds
+
+      - name: deploy the old operator and cluster
+        run: |
+          kubectl create -f /tmp/old/crds.yaml -f /tmp/old/common.yaml -f /tmp/old/csi-operator.yaml
+          kubectl create -f /tmp/old/operator.yaml
+          BLOCK="$(tests/scripts/github-action-helper.sh find_extra_block_dev)"
+          yq w -i -d0 /tmp/old/cluster-test.yaml spec.storage.deviceFilter "${BLOCK}"
+          kubectl create -f /tmp/old/cluster-test.yaml
+          timeout 600 bash -c 'until kubectl get secret rook-ceph-mon -n rook-ceph &>/dev/null && kubectl get cm rook-ceph-mon-endpoints -n rook-ceph &>/dev/null; do sleep 2; done'
+          kubectl create -f /tmp/old/toolbox.yaml
+          kubectl -n rook-ceph wait --for=condition=available deployment/rook-ceph-tools --timeout=300s
+
+      - name: wait for prepare pod
+        run: tests/scripts/github-action-helper.sh wait_for_prepare_pod 2
+
+      - name: wait for ceph to be ready
+        run: tests/scripts/github-action-helper.sh wait_for_ceph_to_be_ready osd 2
+
+      - name: upgrade rehearsal
+        run: OUT=/tmp/upgrade-rehearsal tests/scripts/fivetime-upgrade-rehearsal.sh
+
+      - name: upload results
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: upgrade-rehearsal
+          path: /tmp/upgrade-rehearsal
+          if-no-files-found: ignore
