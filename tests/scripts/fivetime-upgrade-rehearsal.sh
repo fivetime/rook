@@ -48,6 +48,12 @@ dump() {
     kubectl -n "$NS" logs "$p" -c nvmeof-gateway --tail=80 || true
     kubectl -n "$NS" logs "$p" -c nvmeof-gateway --previous --tail=40 2>/dev/null || true
   fi
+  local o
+  for o in $(kubectl -n "$NS" get pods -l app=rook-ceph-osd -o name) $(kubectl -n "$NS" get pods -l app=rook-ceph-osd-prepare -o name); do
+    kubectl -n "$NS" get "$o" -o jsonpath='{.status.phase}' | grep -q Running && [ "$(kubectl -n "$NS" get "$o" -o jsonpath='{.status.containerStatuses[0].ready}')" = true ] && continue
+    echo "--- $o"; kubectl -n "$NS" describe "$o" | sed -n '/^Init Containers/,/^Conditions/p' | grep -E '^  [a-z-]+:$|State|Reason|Image:' || true
+    kubectl -n "$NS" logs "$o" --all-containers --tail=25 2>&1 | tail -60 || true
+  done
   kubectl -n "$NS" logs deploy/rook-ceph-operator --tail=150 | grep -i -E 'nvmeof|error|fail' | tail -60 || true
   cl "nvme list-subsys" 2>/dev/null || true
 }
@@ -69,6 +75,19 @@ gws=json.load(sys.stdin).get("Created Gateways:",[])
 sys.exit(0 if len(gws)==1 and gws[0].get("Availability")=="AVAILABLE" else 1)'
 }
 gw_ready() { [ "$(kubectl -n "$NS" get pods -l "app=rook-ceph-nvmeof,app.kubernetes.io/part-of=$CR" -o jsonpath='{.items[*].status.containerStatuses[*].ready}')" = true ] && cli subsystem list; }
+
+# The initiator shares the node with the OSDs here. While an OSD restarts, the
+# namespace's only replica is away and reads of the NVMe device block, and the
+# OSD's own start-up scans every block device of the node, so a connected
+# device would keep the OSD from ever coming back. Connect only for the checks.
+connect_plain() {
+  cl "nvme connect -t tcp -a $NODE_IP -s 4420 -n $SUB --hostnqn $HOST_PLAIN --hostid $HOSTID_PLAIN" || return 1
+  sleep 5
+  DEV=$(cl "for s in /sys/class/nvme-subsystem/*; do [ \"\$(cat \$s/subsysnqn)\" = $SUB ] && ls \$s | grep -E '^nvme[0-9]+n[0-9]+\$' | head -1; done")
+  [ -n "$DEV" ] || return 1
+  cl "m=\$(cat /sys/block/$DEV/dev); rm -f /dev/qosdev; mknod /dev/qosdev b \${m%:*} \${m#*:}"
+}
+disconnect_all() { cl "nvme disconnect -n $SUB" >/dev/null 2>&1 || true; }
 
 # ---------------------------------------------------------------- checks
 md5_dev() { cl "dd if=/dev/qosdev bs=1M count=256 iflag=direct 2>/dev/null | md5sum | cut -d' ' -f1"; }
@@ -97,11 +116,11 @@ check_state() { # label
   grep -q "\"hostname\": \"$NODE_NAME\"" "$OUT/$l-gwinfo.json" || { log "$l: FAIL - gateway host name is not $NODE_NAME"; fail=1; }
   kubectl -n "$NS" logs "$(gwpod)" -c nvmeof-gateway | grep -i "No valid encryption key\|Failed to decrypt\|decrypt.*fail" && { log "$l: FAIL - gateway cannot use its encryption key"; fail=1; }
 
-  # the listener is really there: the port answers and the initiator is (back) on it
-  local end=$((SECONDS+420))
-  until cl "nvme list-subsys" 2>/dev/null | grep "traddr=$NODE_IP" | grep -q live; do
-    [ $SECONDS -ge $end ] && { log "$l: FAIL - initiator did not get back to the gateway"; cl "nvme list-subsys"; fail=1; break; }
-    sleep 5
+  # the listener is really there: the initiator can connect to it
+  local end=$((SECONDS+300))
+  until connect_plain; do
+    [ $SECONDS -ge $end ] && { log "$l: FAIL - initiator cannot connect to the gateway"; cl "nvme list-subsys"; fail=1; break; }
+    disconnect_all; sleep 10
   done
   local m; m=$(md5_dev)
   if [ "$m" = "$MD5" ]; then log "$l: data intact ($m)"; else log "$l: FAIL - data changed: $m, expected $MD5"; fail=1; fi
@@ -116,6 +135,8 @@ check_state() { # label
       log "$l: FAIL - host with the DH-HMAC-CHAP key can no longer connect"; fail=1
     fi
   fi
+
+  disconnect_all
 
   # the rest of the cluster
   tools ceph mgr module ls --format json | python3 -c 'import json,sys; d=json.load(sys.stdin); sys.exit(0 if "rook" in d.get("enabled_modules",[]) else 1)' \
@@ -285,14 +306,10 @@ else
   log "WARNING - this kernel cannot connect with a DH-HMAC-CHAP key, only the stored key is checked: $(tail -1 "$OUT/keyed-connect.txt")"
 fi
 
-# long loss timeout: with one gateway the path is gone while it restarts
-cl "nvme connect -t tcp -a $NODE_IP -s 4420 -n $SUB --hostnqn $HOST_PLAIN --hostid $HOSTID_PLAIN --ctrl-loss-tmo 1800 --reconnect-delay 5" || die "nvme connect"
-sleep 5
-DEV=$(cl "for s in /sys/class/nvme-subsystem/*; do [ \"\$(cat \$s/subsysnqn)\" = $SUB ] && ls \$s | grep -E '^nvme[0-9]+n[0-9]+\$' | head -1; done")
-[ -n "$DEV" ] || die "no block device for $SUB"
-cl "m=\$(cat /sys/block/$DEV/dev); rm -f /dev/qosdev; mknod /dev/qosdev b \${m%:*} \${m#*:}" || die "mknod $DEV"
+connect_plain || die "nvme connect"
 cl "dd if=/dev/urandom of=/dev/qosdev bs=1M count=256 oflag=direct 2>&1 | tail -1" || die "initial write"
 MD5=$(md5_dev); log "device $DEV, md5 of the first 256M: $MD5"
+disconnect_all
 
 # the NFS server on the separate image: checked later only if it runs here
 e=$((SECONDS+420))
@@ -319,7 +336,7 @@ sys.exit(0 if len(o)==1 and "20.2.5" in next(iter(o)) else 1)' && \
   [ "$(kubectl -n "$NS" get cephcluster my-cluster -o jsonpath='{.status.phase}')" = Ready ] && \
   ! kubectl -n "$NS" get deploy -o jsonpath='{range .items[*]}{.spec.template.spec.containers[0].image}{"\n"}{end}' | grep -q 'v20.2.4-fivetime'
 }
-wait_for 2400 "every daemon on 20.2.5" ceph_all_new
+wait_for 1500 "every daemon on 20.2.5" ceph_all_new
 sleep 30
 check_state ceph-20.2.5
 tools ceph crash ls 2>&1 | tail -5
@@ -368,5 +385,5 @@ wait_for 600 "replacement gateway pod" sh -c "[ -n \"\$(kubectl -n $NS get pods 
 sleep 20
 check_state restart-on-new
 
-cl "nvme disconnect -n $SUB" || true
+disconnect_all
 log "ALL PASS"
