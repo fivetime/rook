@@ -31,7 +31,7 @@ func (r *ReconcileCephNVMeOFGateway) effectiveGatewayConfig(nvmeof *cephv1.CephN
 	if nvmeof.Spec.ConfigMapRef == "" {
 		// The per-instance values (name, address) do not matter to the callers.
 		var err error
-		content, err = getNVMeOFGatewayConfig(gatewayPool(nvmeof), "", "", nvmeof.Spec.Group, false, false, nvmeof.Spec.NVMeOFConfig)
+		content, err = getNVMeOFGatewayConfig(nvmeofPoolName, "", "", nvmeof.Spec.Group, false, false, nvmeof.Spec.NVMeOFConfig)
 		if err != nil {
 			return nil, err
 		}

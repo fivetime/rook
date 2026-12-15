@@ -362,7 +362,7 @@ func (r *ReconcileCephNVMeOFGateway) createCephConfigInitContainer(nvmeof *cephv
 		},
 		v1.EnvVar{
 			Name:  "POOL_NAME",
-			Value: gatewayPool(nvmeof),
+			Value: nvmeofPoolName,
 		},
 		v1.EnvVar{
 			Name:  "ANA_GROUP",
@@ -439,7 +439,7 @@ func (r *ReconcileCephNVMeOFGateway) daemonContainer(nvmeof *cephv1.CephNVMeOFGa
 				},
 				v1.EnvVar{
 					Name:  "POOL_NAME",
-					Value: gatewayPool(nvmeof),
+					Value: nvmeofPoolName,
 				},
 				v1.EnvVar{
 					Name:  "ANA_GROUP",
