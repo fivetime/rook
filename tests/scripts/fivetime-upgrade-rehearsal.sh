@@ -16,6 +16,9 @@ NEW_CEPH_IMAGE=${NEW_CEPH_IMAGE:?}
 NEW_ROOK_IMAGE=${NEW_ROOK_IMAGE:?}
 NEW_ROOK_VERSION=${NEW_ROOK_VERSION:-v1.21.4}
 NVMEOF_IMAGE=${NVMEOF_IMAGE:-quay.io/ceph/nvmeof:1.7}
+# the separately built NFS server image the cluster runs (nfs-ganesha V15)
+GANESHA_IMAGE=${GANESHA_IMAGE:-ghcr.io/fivetime/ceph-nfs-ganesha@sha256:81014800c636fb51ad395ed3618643cc725af354b272ab54a1209f128de9439c}
+NFS15_OK=no
 mkdir -p "$OUT"
 
 CR=nvmeof GROUP=group-a STATE_POOL=nvmeof-rbd-pool DATA_POOL=datapool IMG=vol1
@@ -120,7 +123,16 @@ check_state() { # label
   tools ceph orch status 2>&1 | tee "$OUT/$l-orch.txt" | head -3
   grep -q "Backend: rook" "$OUT/$l-orch.txt" || { log "$l: FAIL - orchestrator backend is not rook"; fail=1; }
   tools ceph nfs cluster info my-nfs > "$OUT/$l-nfs-info.txt" 2>&1 || { log "$l: FAIL - ceph nfs cluster info"; cat "$OUT/$l-nfs-info.txt"; fail=1; }
-  [ "$(kubectl -n "$NS" get deploy -l app=rook-ceph-nfs -o jsonpath='{.items[0].status.readyReplicas}')" = 1 ] || { log "$l: FAIL - NFS server not ready"; fail=1; }
+  [ "$(kubectl -n "$NS" get deploy -l app=rook-ceph-nfs,ceph_nfs=my-nfs -o jsonpath='{.items[0].status.readyReplicas}')" = 1 ] || { log "$l: FAIL - NFS server not ready"; fail=1; }
+  if [ "$NFS15_OK" = yes ]; then
+    local e15=$((SECONDS+300))
+    until [ "$(kubectl -n "$NS" get deploy -l app=rook-ceph-nfs,ceph_nfs=nfs-v15 -o jsonpath='{.items[0].status.readyReplicas}')" = 1 ]; do
+      [ $SECONDS -ge $e15 ] && { log "$l: FAIL - NFS server on the separate image not ready"; kubectl -n "$NS" logs -l app=rook-ceph-nfs,ceph_nfs=nfs-v15 -c nfs-ganesha --tail=30; fail=1; break; }
+      sleep 5
+    done
+    kubectl -n "$NS" exec deploy/rook-ceph-nfs-nfs-v15-a -c nfs-ganesha -- ganesha.nfsd -v 2>&1 | head -1
+    kubectl -n "$NS" get deploy rook-ceph-nfs-nfs-v15-a -o jsonpath='{.spec.template.spec.containers[0].image}{"\n"}' | grep -q "${GANESHA_IMAGE##*@}" || { log "$l: FAIL - NFS server image was changed"; fail=1; }
+  fi
   [ "$(kubectl -n "$NS" get deploy -l app=rook-ceph-mds -o jsonpath='{.items[0].status.readyReplicas}')" = 1 ] || { log "$l: FAIL - MDS not ready"; fail=1; }
   tools ceph versions | tee "$OUT/$l-versions.json" | tr -d '\n '; echo
   tools ceph health detail | head -12
@@ -194,6 +206,12 @@ kind: CephNFS
 metadata: {name: my-nfs, namespace: $NS}
 spec:
   server: {active: 1}
+---
+apiVersion: ceph.rook.io/v1
+kind: CephNFS
+metadata: {name: nfs-v15, namespace: $NS}
+spec:
+  server: {active: 1, image: "$GANESHA_IMAGE"}
 YAML
 for p in $STATE_POOL $DATA_POOL builtin-nfs; do
   kubectl -n "$NS" wait cephblockpool/$p --for=jsonpath='{.status.phase}'=Ready --timeout=600s || die "pool $p"
@@ -275,6 +293,18 @@ DEV=$(cl "for s in /sys/class/nvme-subsystem/*; do [ \"\$(cat \$s/subsysnqn)\" =
 cl "m=\$(cat /sys/block/$DEV/dev); rm -f /dev/qosdev; mknod /dev/qosdev b \${m%:*} \${m#*:}" || die "mknod $DEV"
 cl "dd if=/dev/urandom of=/dev/qosdev bs=1M count=256 oflag=direct 2>&1 | tail -1" || die "initial write"
 MD5=$(md5_dev); log "device $DEV, md5 of the first 256M: $MD5"
+
+# the NFS server on the separate image: checked later only if it runs here
+e=$((SECONDS+420))
+until [ "$(kubectl -n "$NS" get deploy -l app=rook-ceph-nfs,ceph_nfs=nfs-v15 -o jsonpath='{.items[0].status.readyReplicas}' 2>/dev/null)" = 1 ]; do
+  [ $SECONDS -ge $e ] && break; sleep 5
+done
+if [ "$(kubectl -n "$NS" get deploy -l app=rook-ceph-nfs,ceph_nfs=nfs-v15 -o jsonpath='{.items[0].status.readyReplicas}' 2>/dev/null)" = 1 ]; then
+  NFS15_OK=yes; log "NFS server on $GANESHA_IMAGE is ready"
+else
+  log "WARNING - NFS server on the separate image does not start on the old versions either, not checked further"
+  kubectl -n "$NS" get pods -l app=rook-ceph-nfs -o wide; kubectl -n "$NS" logs -l app=rook-ceph-nfs,ceph_nfs=nfs-v15 -c nfs-ganesha --tail=20 || true
+fi
 
 check_state old
 
