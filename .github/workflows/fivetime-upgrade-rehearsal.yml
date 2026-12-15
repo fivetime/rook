@@ -81,8 +81,14 @@ jobs:
       - name: wait for prepare pod
         run: tests/scripts/github-action-helper.sh wait_for_prepare_pod 2
 
+      # not validate_cluster.sh: it expects the CSI pods of the new release
       - name: wait for ceph to be ready
-        run: tests/scripts/github-action-helper.sh wait_for_ceph_to_be_ready osd 2
+        run: |
+          T="kubectl -n rook-ceph exec deploy/rook-ceph-tools -- ceph --connect-timeout 10"
+          timeout 900 bash -c "until [ \"\$($T osd stat -f json | jq .num_up_osds)\" = 2 ]; do sleep 10; done"
+          timeout 600 bash -c "until [ \"\$(kubectl -n rook-ceph get cephcluster my-cluster -o jsonpath='{.status.phase}')\" = Ready ]; do sleep 10; done"
+          $T status
+          kubectl -n rook-ceph get pods
 
       - name: upgrade rehearsal
         run: OUT=/tmp/upgrade-rehearsal tests/scripts/fivetime-upgrade-rehearsal.sh
