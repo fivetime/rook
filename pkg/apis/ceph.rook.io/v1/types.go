@@ -3128,6 +3128,14 @@ type GaneshaServerSpec struct {
 	// +optional
 	Port int32 `json:"port,omitempty"`
 
+	// CopyOffload sets Copy_Offload in the NFSv4 block of the Ganesha config: whether the server
+	// performs NFSv4.2 COPY itself. Server-side copies are not subject to Ganesha's QoS limits,
+	// so set it to false when exports are rate limited; clients then copy through READ and WRITE.
+	// If not set, Ganesha's default applies (enabled).
+	// +nullable
+	// +optional
+	CopyOffload *bool `json:"copyOffload,omitempty"`
+
 	// A liveness-probe to verify that Ganesha server has valid run-time state.
 	// If LivenessProbe.Disabled is false and LivenessProbe.Probe is nil uses default probe.
 	// +optional

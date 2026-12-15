@@ -107,6 +107,10 @@ The `server` spec sets configuration for Rook-created NFS-Ganesha server pods.
     Useful when host networking is enabled and the default NFS port is already in use on the host.
     The operator-created Service uses the same port. Clients and any user-created exposure Services
     (LoadBalancer or NodePort) must use this port as well.
+* `copyOffload`: Sets `Copy_Offload` in the `NFSv4` block of the Ganesha config, that is, whether the
+    server performs NFSv4.2 `COPY` itself. Server-side copies are not subject to Ganesha's QoS limits;
+    set it to `false` when exports are rate limited, and clients then copy through `READ` and `WRITE`.
+    If not set, Ganesha's default applies (enabled).
 
 ### Security
 

@@ -92,7 +92,7 @@ jobs:
           cache: true
 
       - name: Unit tests
-        run: go test -tags ceph_preview ./pkg/operator/ceph/nvmeof/... ./pkg/operator/k8sutil/... ./pkg/operator/ceph/cluster/mgr/...
+        run: go test -tags ceph_preview ./pkg/operator/ceph/nvmeof/... ./pkg/operator/ceph/nfs/... ./pkg/operator/k8sutil/... ./pkg/operator/ceph/cluster/mgr/...
 
       # Flags follow the upstream Makefile: CGO off, ceph_preview tag, stripped, and the
       # version string left at the upstream release. The rook-version label on every

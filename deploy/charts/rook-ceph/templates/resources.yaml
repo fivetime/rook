@@ -11054,6 +11054,14 @@ spec:
                       nullable: true
                       type: object
                       x-kubernetes-preserve-unknown-fields: true
+                    copyOffload:
+                      description: |-
+                        CopyOffload sets Copy_Offload in the NFSv4 block of the Ganesha config: whether the server
+                        performs NFSv4.2 COPY itself. Server-side copies are not subject to Ganesha's QoS limits,
+                        so set it to false when exports are rate limited; clients then copy through READ and WRITE.
+                        If not set, Ganesha's default applies (enabled).
+                      nullable: true
+                      type: boolean
                     hostNetwork:
                       description: Whether host networking is enabled for the Ganesha server. If not set, the network settings from the cluster CR will be applied.
                       nullable: true
