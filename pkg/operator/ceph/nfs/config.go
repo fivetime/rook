@@ -131,7 +131,7 @@ EXPORT_DEFAULTS {
 NFSv4 {
 	Delegations = false;
 	RecoveryBackend = "rados_cluster";
-	Minor_Versions = 1, 2;
+	Minor_Versions = 1, 2;` + ganeshaCopyOffloadLine(n) + `
 }
 
 RADOS_KV {
@@ -154,6 +154,15 @@ RGW {
 
 %url	` + url + `
 `
+}
+
+// ganeshaCopyOffloadLine returns the Copy_Offload line of the NFSv4 block, or nothing when the
+// CephNFS leaves it to Ganesha. Ganesha takes one NFSv4 block only, so a user config cannot set it.
+func ganeshaCopyOffloadLine(n *cephv1.CephNFS) string {
+	if n.Spec.Server.CopyOffload == nil {
+		return ""
+	}
+	return fmt.Sprintf("\n\tCopy_Offload = %t;", *n.Spec.Server.CopyOffload)
 }
 
 func ganeshaKrbConfigBlock(kerberosSpec *cephv1.KerberosSpec) string {

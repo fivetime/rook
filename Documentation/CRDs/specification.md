@@ -8536,6 +8536,21 @@ Useful when host networking is enabled and the default NFS port is already in us
 </tr>
 <tr>
 <td>
+<code>copyOffload</code><br/>
+<em>
+bool
+</em>
+</td>
+<td>
+<em>(Optional)</em>
+<p>CopyOffload sets Copy_Offload in the NFSv4 block of the Ganesha config: whether the server
+performs NFSv4.2 COPY itself. Server-side copies are not subject to Ganesha&rsquo;s QoS limits,
+so set it to false when exports are rate limited; clients then copy through READ and WRITE.
+If not set, Ganesha&rsquo;s default applies (enabled).</p>
+</td>
+</tr>
+<tr>
+<td>
 <code>livenessProbe</code><br/>
 <em>
 <a href="#ceph.rook.io/v1.ProbeSpec">

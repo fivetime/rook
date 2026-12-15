@@ -623,3 +623,27 @@ func TestDeploymentConfigOverrides(t *testing.T) {
 	assert.NotEqual(t, cephclient.DefaultConfigDir, overrideMount.MountPath)
 	optest.NewPodSpecTester(t, &d.Spec.Template.Spec).AssertVolumesAndMountsMatch()
 }
+
+func TestGetGaneshaConfigCopyOffload(t *testing.T) {
+	nfs := &cephv1.CephNFS{
+		ObjectMeta: metav1.ObjectMeta{Name: "my-nfs", Namespace: "rook-ceph"},
+		Spec: cephv1.NFSGaneshaSpec{
+			RADOS:  cephv1.GaneshaRADOSSpec{Pool: ".nfs", Namespace: "my-nfs"},
+			Server: cephv1.GaneshaServerSpec{Active: 1},
+		},
+	}
+
+	cfg := getGaneshaConfig(nfs, cephver.Squid, "a")
+	assert.NotContains(t, cfg, "Copy_Offload")
+	assert.Contains(t, cfg, "Minor_Versions = 1, 2;\n}")
+
+	off := false
+	nfs.Spec.Server.CopyOffload = &off
+	cfg = getGaneshaConfig(nfs, cephver.Squid, "a")
+	assert.Contains(t, cfg, "Minor_Versions = 1, 2;\n\tCopy_Offload = false;\n}")
+
+	on := true
+	nfs.Spec.Server.CopyOffload = &on
+	cfg = getGaneshaConfig(nfs, cephver.Squid, "a")
+	assert.Contains(t, cfg, "Minor_Versions = 1, 2;\n\tCopy_Offload = true;\n}")
+}
