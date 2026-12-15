@@ -461,6 +461,28 @@ PY
   sleep 10
   r=($(measure rbd-bw randrw 1M 30));   expect "D1 rbd_qos_bps_limit read+write MiB/s" ${r[0]} 10 || log "D1: rbd_qos_bps_limit is NOT enforced"
   r=($(measure rbd-iops randrw 4k 30)); expect "D1 rbd_qos_iops_limit read+write IOPS" ${r[1]} 500 || log "D1: rbd_qos_iops_limit is NOT enforced"
+  log "D1b: rbd_qos across a gateway failure and its return"
+  local grp1; grp1=$(python3 -c 'import json,sys; t=open(sys.argv[1]).read(); print(json.loads(t[t.find("{"):])["namespaces"][0]["load_balancing_group"])' "$OUT/d-namespace.json")
+  local gw1; gw1=$(gwmap $group | python3 -c 'import json,sys; print([g["gw-id"] for g in json.load(sys.stdin)["Created Gateways:"] if g.get("anagrp-id")==int(sys.argv[1])][0])' "$grp1")
+  local victim1; victim1=$(kubectl -n "$NS" get pods -l "app=rook-ceph-nvmeof,app.kubernetes.io/part-of=$cr" -o name | grep -- "-${gw1##*-}-" | head -1)
+  local dep1=${victim1#pod/}; dep1=${dep1%-*-*}
+  log "D1b: namespace is in ANA group $grp1, served by $gw1 ($victim1)"
+  kubectl -n "$NS" scale deploy/rook-ceph-operator --replicas=0
+  kubectl -n "$NS" scale deploy/$dep1 --replicas=0
+  kubectl -n "$NS" wait --for=delete "$victim1" --timeout=120s || true
+  sleep 20
+  gwmap $group | grep -E '"gw-id"|Availability|ana states' || true
+  cl "nvme list-subsys" | tee "$OUT/d-subsys-rbd-failover.txt"
+  r=($(measure rbd-fo-bw randrw 1M 30));   expect "D1b rbd_qos after failover read+write MiB/s" ${r[0]} 10 || fail=1
+  python3 -c 'import sys; sys.exit(0 if float(sys.argv[1])>1 else 1)' ${r[0]} || { log "D1b: FAIL - no I/O after failover"; fail=1; }
+  r=($(measure rbd-fo-iops randrw 4k 30)); expect "D1b rbd_qos after failover read+write IOPS" ${r[1]} 500 || fail=1
+  kubectl -n "$NS" scale deploy/$dep1 --replicas=1
+  kubectl -n "$NS" scale deploy/rook-ceph-operator --replicas=1
+  wait_converged $group $n 900 || { dump $cr $group; return 1; }
+  sleep 10
+  cl "nvme list-subsys" | tee "$OUT/d-subsys-rbd-failback.txt"
+  r=($(measure rbd-fb-bw randrw 1M 30));   expect "D1b rbd_qos after failback read+write MiB/s" ${r[0]} 10 || fail=1
+  r=($(measure rbd-fb-iops randrw 4k 30)); expect "D1b rbd_qos after failback read+write IOPS" ${r[1]} 500 || fail=1
   log "D1: set_qos without --force while the image carries rbd_qos:"
   cli namespace set_qos --subsystem $sub --nsid $nsid --rw-megabytes-per-second 10 | tail -2
   tools rbd config image remove $pool/$img rbd_qos_bps_limit
