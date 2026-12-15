@@ -26,6 +26,7 @@ env:
   OLD_ROOK_IMAGE: ghcr.io/fivetime/rook-ceph:v1.20.6-fivetime-1942ceca8533
   OLD_CEPH_IMAGE: ghcr.io/fivetime/ceph:v20.2.4-fivetime-201f4994d34f
   NEW_ROOK_IMAGE: ${{ inputs.new_rook_image || 'ghcr.io/fivetime/rook-ceph:v1.21.4-fivetime-8ae56bdb7666' }}
+  NOPOOL_ROOK_IMAGE: ghcr.io/fivetime/rook-ceph:v1.21.4-fivetime-74bc47a08d16
   NEW_CEPH_IMAGE: ${{ inputs.new_ceph_image || 'ghcr.io/fivetime/ceph:v20.2.5-fivetime-472d7bea8c8e' }}
 
 jobs:

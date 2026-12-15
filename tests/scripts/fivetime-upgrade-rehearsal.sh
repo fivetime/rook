@@ -21,7 +21,10 @@ GANESHA_IMAGE=${GANESHA_IMAGE:-ghcr.io/fivetime/ceph-nfs-ganesha@sha256:81014800
 NFS15_OK=no
 mkdir -p "$OUT"
 
-CR=nvmeof GROUP=group-a STATE_POOL=nvmeof-rbd-pool DATA_POOL=datapool IMG=vol1
+CR=nvmeof GROUP=group-a STATE_POOL=nvmeof-rbd-pool OTHER_POOL=.nvmeof DATA_POOL=datapool IMG=vol1
+# operator without the fork-only spec.pool patch, for the last phase
+NOPOOL_ROOK_IMAGE=${NOPOOL_ROOK_IMAGE:-}
+NOPOOL_REF=${NOPOOL_REF:-v1.21.4-fivetime}
 SUB=nqn.2016-06.io.spdk:cinder
 HOST_KEYED=nqn.2014-08.org.nvmexpress:uuid:00000000-0000-4000-8000-00000000a001
 HOST_PLAIN=nqn.2014-08.org.nvmexpress:uuid:00000000-0000-4000-8000-00000000b002
@@ -101,8 +104,8 @@ check_state() { # label
   kubectl -n "$NS" exec "$(gwpod)" -c nvmeof-gateway -- grep -E '^(pool|name|group|override_hostname|tgt_cmd_extra_args|enable_auth)' /etc/ceph/nvmeof.conf | tee "$OUT/$l-conf.txt"
   grep -q "^pool *= *$STATE_POOL" "$OUT/$l-conf.txt" || { log "$l: FAIL - gateway is not on pool $STATE_POOL"; fail=1; }
   grep -q "^tgt_cmd_extra_args *= *-m 0x3 --interrupt-mode" "$OUT/$l-conf.txt" || { log "$l: FAIL - tgt_cmd_extra_args changed"; fail=1; }
-  out=$(tools ceph nvme-gw show .nvmeof $GROUP 2>&1)
-  echo "$out" | grep -q '"gw-id"' && { log "$l: FAIL - a gateway registered under pool .nvmeof"; echo "$out"; fail=1; }
+  out=$(tools ceph nvme-gw show $OTHER_POOL $GROUP 2>&1)
+  echo "$out" | grep -q '"gw-id"' && { log "$l: FAIL - a gateway registered under pool $OTHER_POOL"; echo "$out"; fail=1; }
 
   cli --format json subsystem list > "$OUT/$l-subsystems.json"
   grep -q "$SUB" "$OUT/$l-subsystems.json" || { log "$l: FAIL - subsystem lost"; fail=1; }
@@ -386,4 +389,80 @@ sleep 20
 check_state restart-on-new
 
 disconnect_all
+
+# ---------------------------------------------------------------- phase 4
+# Move the group's state from the pool the CR names to .nvmeof, the pool
+# upstream v1.21 always uses. All gateways of the group are down meanwhile.
+log "phase 4: move the gateway state from $STATE_POOL to .nvmeof"
+OLD_POOL=$STATE_POOL
+kubectl apply -f - <<YAML || die "creating the .nvmeof pool"
+apiVersion: ceph.rook.io/v1
+kind: CephBlockPool
+metadata:
+  name: builtin-nvmeof
+  namespace: $NS
+spec:
+  name: .nvmeof
+  failureDomain: osd
+  replicated:
+    size: 1
+    requireSafeReplicaSize: false
+YAML
+wait_for 600 ".nvmeof pool ready" sh -c "[ \"\$(kubectl -n $NS get cephblockpool builtin-nvmeof -o jsonpath='{.status.phase}')\" = Ready ]"
+wait_for 300 ".nvmeof pool has an application" sh -c "kubectl -n $NS exec deploy/rook-ceph-tools -- ceph osd pool application get .nvmeof | grep -q '\"'"
+tools ceph osd pool application get .nvmeof | tr -d '\n '; echo
+STATE_OBJ=nvmeof.$GROUP.state
+omap_sum() { tools rados -p "$1" listomapvals $STATE_OBJ | md5sum | cut -d' ' -f1; }
+kubectl -n "$NS" scale deploy/rook-ceph-operator --replicas=0
+kubectl -n "$NS" wait --for=delete pod -l app=rook-ceph-operator --timeout=180s || true
+GWDEPLOYS=$(kubectl -n "$NS" get deploy -l "app=rook-ceph-nvmeof,app.kubernetes.io/part-of=$CR" -o name)
+T0=$SECONDS
+kubectl -n "$NS" scale $GWDEPLOYS --replicas=0 || die "stopping the gateways"
+kubectl -n "$NS" wait --for=delete pod -l "app=rook-ceph-nvmeof,app.kubernetes.io/part-of=$CR" --timeout=300s || die "gateway pods did not stop"
+tools ceph nvme-gw show $OLD_POOL $GROUP | tee "$OUT/migrate-old-map-after-stop.json" | grep -E 'num gws|gw-id' || true
+# the preStop hook deregisters each gateway; do it here for any that is left
+for g in $(python3 -c 'import json,sys; print(" ".join(x["gw-id"] for x in json.load(open(sys.argv[1])).get("Created Gateways:",[])))' "$OUT/migrate-old-map-after-stop.json"); do
+  log "gateway $g still registered under $OLD_POOL, deleting it"
+  tools ceph nvme-gw delete "$g" $OLD_POOL $GROUP || die "nvme-gw delete $g"
+done
+[ "$(tools rados -p $OLD_POOL listwatchers $STATE_OBJ | wc -l)" = 0 ] || die "the state object still has watchers"
+tools rados -p .nvmeof stat $STATE_OBJ >/dev/null 2>&1 && die "a state object already exists in .nvmeof"
+SUM_OLD=$(omap_sum $OLD_POOL); KEYS_OLD=$(tools rados -p $OLD_POOL listomapkeys $STATE_OBJ | wc -l)
+tools rados -p $OLD_POOL cp $STATE_OBJ $STATE_OBJ --target-pool .nvmeof || die "copying the state object"
+SUM_NEW=$(omap_sum .nvmeof); KEYS_NEW=$(tools rados -p .nvmeof listomapkeys $STATE_OBJ | wc -l)
+log "state object: $KEYS_OLD keys in $OLD_POOL, $KEYS_NEW keys in .nvmeof"
+[ "$KEYS_OLD" -gt 3 ] && [ "$SUM_OLD" = "$SUM_NEW" ] || die "the copy of the state object differs ($SUM_OLD / $SUM_NEW)"
+kubectl -n "$NS" patch cephnvmeofgateway $CR --type json -p '[{"op":"remove","path":"/spec/pool"}]' || die "removing spec.pool"
+kubectl -n "$NS" scale deploy/rook-ceph-operator --replicas=1
+STATE_POOL=.nvmeof OTHER_POOL=$OLD_POOL
+wait_for 900 "gateway deployment on pool .nvmeof" sh -c "kubectl -n $NS get deploy -l app=rook-ceph-nvmeof,app.kubernetes.io/part-of=$CR -o jsonpath='{.items[0].spec.template.spec.containers[0].env[?(@.name==\"POOL_NAME\")].value}' | grep -qx .nvmeof"
+wait_for 900 "gateway AVAILABLE under .nvmeof" gw_available
+log "gateways were down for about $((SECONDS-T0))s"
+tools ceph nvme-gw show .nvmeof $GROUP | grep -E '"gw-id"|anagrp-id|Availability|ana states'
+sleep 20
+check_state migrated
+[ "$(omap_sum $OLD_POOL)" = "$SUM_OLD" ] || die "the old state object was modified after the move"
+log "old state object in $OLD_POOL untouched"
+
+# ---------------------------------------------------------------- phase 5
+if [ -n "$NOPOOL_ROOK_IMAGE" ]; then
+  log "phase 5: operator without the spec.pool patch ($NOPOOL_ROOK_IMAGE)"
+  OLDPOD=$(gwpod)
+  git fetch -q origin "$NOPOOL_REF" || die "fetching $NOPOOL_REF"
+  git show FETCH_HEAD:deploy/examples/crds.yaml > "$OUT/crds-nopool.yaml"
+  grep -q 'nvmeof metadata pool\|state pool' "$OUT/crds-nopool.yaml" && log "note: the CRD file still mentions a pool"
+  kubectl -n "$NS" scale deploy/rook-ceph-operator --replicas=0
+  kubectl -n "$NS" wait --for=delete pod -l app=rook-ceph-operator --timeout=180s || true
+  kubectl apply --server-side --force-conflicts -f "$OUT/crds-nopool.yaml" > "$OUT/apply-crds-nopool.txt" 2>&1 || { tail -20 "$OUT/apply-crds-nopool.txt"; die "applying the CRDs without spec.pool"; }
+  kubectl get crd cephnvmeofgateways.ceph.rook.io -o json | python3 -c 'import json,sys; p=json.load(sys.stdin)["spec"]["versions"][0]["schema"]["openAPIV3Schema"]["properties"]["spec"]["properties"]; sys.exit(1 if "pool" in p else 0)' || die "the CRD still has spec.pool"
+  kubectl -n "$NS" set image deploy/rook-ceph-operator rook-ceph-operator="$NOPOOL_ROOK_IMAGE" || die "setting the operator image"
+  kubectl -n "$NS" scale deploy/rook-ceph-operator --replicas=1
+  kubectl -n "$NS" rollout status deploy/rook-ceph-operator --timeout=300s || die "operator without the patch did not start"
+  # let it reconcile the gateway at least once
+  wait_for 600 "the operator reconciling the gateway" sh -c "kubectl -n $NS logs deploy/rook-ceph-operator | grep -q 'ceph nvmeof gateway service running'"
+  sleep 60
+  if [ "$(gwpod)" = "$OLDPOD" ]; then log "gateway pod was not restarted by the operator change"; else log "NOTE - the gateway pod was replaced: $OLDPOD -> $(gwpod)"; fi
+  check_state nopool-operator
+  kubectl -n "$NS" logs deploy/rook-ceph-operator | grep -E ' E \| ' | grep -i nvmeof | tail -5 || true
+fi
 log "ALL PASS"
