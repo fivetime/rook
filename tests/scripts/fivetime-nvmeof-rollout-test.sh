@@ -333,11 +333,180 @@ YAML
   log "C: PASS"
 }
 
+# ---------------------------------------------------------------- D
+# What limits the I/O of one exported volume, measured with fio through the
+# kernel NVMe/TCP initiator on a 3-gateway group:
+#   D1  rbd_qos_* on the RBD image (what Cinder's RBD driver sets for a
+#       back-end QoS spec), changed while the namespace is exported
+#   D2  the gateway's namespace QoS (SPDK bdev_set_qos_limit)
+#   D3  D2 across a gateway failure and its return
+scenario_d() {
+  local cr=qos group=group-qos n=3 sub=nqn.2016-06.io.spdk:fivetime-qos pool=qospool img=qosimg
+  local fail=0
+  log "D: per-volume I/O limits"
+  sudo modprobe nvme_tcp || { log "D: FAIL - no nvme_tcp module on this runner"; return 1; }
+  log "D: nvme_core multipath=$(cat /sys/module/nvme_core/parameters/multipath)"
+  kubectl apply -f - <<YAML
+apiVersion: ceph.rook.io/v1
+kind: CephBlockPool
+metadata:
+  name: $pool
+  namespace: $NS
+spec:
+  failureDomain: osd
+  replicated:
+    size: 1
+    requireSafeReplicaSize: false
+---
+apiVersion: ceph.rook.io/v1
+kind: CephNVMeOFGateway
+metadata:
+  name: $cr
+  namespace: $NS
+spec:
+  image: ${NVMEOF_IMAGE:-quay.io/ceph/nvmeof:1.7}
+  group: $group
+  instances: $n
+  hostNetwork: false
+YAML
+  kubectl -n "$NS" wait cephblockpool/$pool --for=jsonpath='{.status.phase}'=Ready --timeout=600s || return 1
+  local end=$((SECONDS+900))
+  until [ "$(kubectl -n "$NS" get pods -l "app=rook-ceph-nvmeof,app.kubernetes.io/part-of=$cr" -o jsonpath='{.items[*].status.containerStatuses[*].ready}' | tr ' ' '\n' | grep -c true)" = $n ]; do
+    [ $SECONDS -ge $end ] && { log "D: gateways never came up"; dump $cr $group; return 1; }
+    sleep 5
+  done
+  add_subsystem $cr $group || { dump $cr $group; return 1; }
+  wait_converged $group $n 900 || { dump $cr $group; return 1; }
+
+  gwpod() { kubectl -n "$NS" get pods -l "app=rook-ceph-nvmeof,app.kubernetes.io/part-of=$cr" --field-selector=status.phase=Running -o name | head -1; }
+  cli() { local p; p=$(gwpod); local ip; ip=$(kubectl -n "$NS" get "$p" -o jsonpath='{.status.podIP}')
+          kubectl -n "$NS" exec "$p" -c nvmeof-gateway -- sh -c "cd /src && python3 -m control.cli --server-address $ip --server-port 5500 $*" 2>&1; }
+  tools rbd create --size 4G $pool/$img || return 1
+  cli namespace add --subsystem $sub --rbd-pool $pool --rbd-image $img
+  cli host add --subsystem $sub --host-nqn "'*'"
+  cli --format json namespace list --subsystem $sub | tee "$OUT/d-namespace.json"
+  local nsid; nsid=$(python3 -c 'import json,sys; t=open(sys.argv[1]).read(); print(json.loads(t[t.find("{"):])["namespaces"][0]["nsid"])' "$OUT/d-namespace.json")
+  [ -n "$nsid" ] || { log "D: FAIL - namespace not listed"; return 1; }
+  cli gw version || true
+
+  kubectl -n "$NS" apply -f - <<YAML
+apiVersion: v1
+kind: Pod
+metadata:
+  name: nvme-client
+  namespace: $NS
+spec:
+  hostNetwork: true
+  hostPID: true
+  restartPolicy: Never
+  containers:
+    - name: c
+      image: alpine:3.21
+      command: ["sh", "-c", "apk add --no-cache nvme-cli fio >/dev/null && touch /ready && sleep 86400"]
+      securityContext: {privileged: true}
+      volumeMounts:
+        - {name: sys, mountPath: /sys}
+  volumes:
+    - {name: sys, hostPath: {path: /sys}}
+YAML
+  end=$((SECONDS+300))
+  until kubectl -n "$NS" exec nvme-client -- test -f /ready 2>/dev/null; do
+    [ $SECONDS -ge $end ] && { log "D: FAIL - client pod not ready"; kubectl -n "$NS" describe pod nvme-client | tail -20; return 1; }
+    sleep 5
+  done
+  cl() { kubectl -n "$NS" exec nvme-client -- sh -c "$*"; }
+  # The pod has its own /dev: make the nodes the kernel announced in /sys.
+  cl "m=\$(cat /sys/class/misc/nvme-fabrics/dev); [ -e /dev/nvme-fabrics ] || mknod /dev/nvme-fabrics c \${m%:*} \${m#*:}" || { log "D: FAIL - no nvme-fabrics device"; return 1; }
+  local hostid=00000000-0000-4000-8000-00000000d000
+  local ip
+  for ip in $(kubectl -n "$NS" get pods -l "app=rook-ceph-nvmeof,app.kubernetes.io/part-of=$cr" -o jsonpath='{.items[*].status.podIP}'); do
+    cl "nvme connect -t tcp -a $ip -s 4420 -n $sub --hostnqn nqn.2014-08.org.nvmexpress:uuid:$hostid --hostid $hostid" || { log "D: FAIL - nvme connect $ip"; dump $cr $group; return 1; }
+  done
+  sleep 5
+  local dev; dev=$(cl "for s in /sys/class/nvme-subsystem/*; do [ \"\$(cat \$s/subsysnqn)\" = $sub ] && ls \$s | grep -E '^nvme[0-9]+n[0-9]+\$' | head -1; done")
+  [ -n "$dev" ] || { log "D: FAIL - no block device for $sub"; cl "nvme list; nvme list-subsys"; return 1; }
+  cl "m=\$(cat /sys/block/$dev/dev); rm -f /dev/qosdev; mknod /dev/qosdev b \${m%:*} \${m#*:}" || { log "D: FAIL - mknod for $dev"; return 1; }
+  log "D: device $dev"; dev=/dev/qosdev
+  cl "nvme list-subsys" | tee "$OUT/d-subsys-before.txt"
+  # allocate the image, so that reads do real I/O
+  cl "fio --name=fill --filename=$dev --rw=write --bs=4M --direct=1 --ioengine=libaio --iodepth=8 --size=1G >/dev/null"
+
+  # measure <tag> <fio rw> <bs> <seconds>: prints "<MiB/s read+write> <IOPS read+write>"
+  measure() {
+    local tag=$1 rw=$2 bs=$3 secs=$4
+    cl "fio --name=$tag --filename=$dev --rw=$rw --rwmixread=50 --bs=$bs --size=1G --direct=1 --ioengine=libaio --iodepth=32 --time_based --runtime=$secs --output-format=json" > "$OUT/d-$tag.json" 2>"$OUT/d-$tag.err" || { log "D: fio $tag failed"; cat "$OUT/d-$tag.err"; echo "0 0"; return 1; }
+    python3 - "$OUT/d-$tag.json" <<'PY'
+import json,sys
+t=open(sys.argv[1]).read(); j=json.loads(t[t.find("{"):])["jobs"][0]
+print(round((j["read"]["bw_bytes"]+j["write"]["bw_bytes"])/1048576,2), round(j["read"]["iops"]+j["write"]["iops"]))
+PY
+  }
+  # expect <what> <measured> <limit>: at most 10% over
+  expect() { python3 -c 'import sys; m,l=float(sys.argv[2]),float(sys.argv[3]); ok=m<=l*1.1; print("D: %s: measured %s, limit %s -> %s"%(sys.argv[1],m,l,"within" if ok else "EXCEEDED")); sys.exit(0 if ok else 1)' "$@"; }
+
+  local r
+  r=($(measure base-bw randrw 1M 20));  local bw0=${r[0]}
+  r=($(measure base-iops randrw 4k 20)); local iops0=${r[1]}
+  log "D0: no limit: $bw0 MiB/s (1M randrw), $iops0 IOPS (4k randrw)"
+
+  log "D1: rbd_qos_* on the image, set while exported"
+  tools rbd config image set $pool/$img rbd_qos_bps_limit 10485760
+  tools rbd config image set $pool/$img rbd_qos_iops_limit 500
+  sleep 10
+  r=($(measure rbd-bw randrw 1M 30));   expect "D1 rbd_qos_bps_limit read+write MiB/s" ${r[0]} 10 || log "D1: rbd_qos_bps_limit is NOT enforced"
+  r=($(measure rbd-iops randrw 4k 30)); expect "D1 rbd_qos_iops_limit read+write IOPS" ${r[1]} 500 || log "D1: rbd_qos_iops_limit is NOT enforced"
+  log "D1: set_qos without --force while the image carries rbd_qos:"
+  cli namespace set_qos --subsystem $sub --nsid $nsid --rw-megabytes-per-second 10 | tail -2
+  tools rbd config image remove $pool/$img rbd_qos_bps_limit
+  tools rbd config image remove $pool/$img rbd_qos_iops_limit
+  sleep 10
+  r=($(measure rbd-off-bw randrw 1M 20)); log "D1: after removing rbd_qos: ${r[0]} MiB/s"
+
+  log "D2: namespace QoS on the gateway"
+  cli namespace set_qos --subsystem $sub --nsid $nsid --rw-megabytes-per-second 10 --rw-ios-per-second 1000 | tail -2
+  cli --format json namespace list --subsystem $sub > "$OUT/d-namespace-qos.json"
+  r=($(measure ns-bw randrw 1M 30));    expect "D2 namespace read+write MiB/s" ${r[0]} 10 || fail=1
+  r=($(measure ns-bw-read randread 1M 20));  expect "D2 namespace read-only MiB/s" ${r[0]} 10 || fail=1
+  r=($(measure ns-bw-write randwrite 1M 20)); expect "D2 namespace write-only MiB/s" ${r[0]} 10 || fail=1
+  r=($(measure ns-iops randrw 4k 30));  expect "D2 namespace read+write IOPS" ${r[1]} 1000 || fail=1
+  python3 -c 'import sys; b,i=float(sys.argv[1]),float(sys.argv[2]); print("D: baseline is %.1fx the bandwidth limit and %.1fx the IOPS limit"%(b/10,i/1000)); sys.exit(0 if b>=15 and i>=1500 else 1)' "$bw0" "$iops0" \
+    || log "D: WARNING - baseline too close to the limits, the result says little"
+
+  log "D3: the gateway serving the namespace goes away"
+  local grp; grp=$(python3 -c 'import json,sys; t=open(sys.argv[1]).read(); print(json.loads(t[t.find("{"):])["namespaces"][0]["load_balancing_group"])' "$OUT/d-namespace.json")
+  local gw; gw=$(gwmap $group | python3 -c 'import json,sys; print([g["gw-id"] for g in json.load(sys.stdin)["Created Gateways:"] if g.get("anagrp-id")==int(sys.argv[1])][0])' "$grp")
+  local victim; victim=$(kubectl -n "$NS" get pods -l "app=rook-ceph-nvmeof,app.kubernetes.io/part-of=$cr" -o name | grep -- "-${gw##*-}-" | head -1)
+  log "D3: namespace is in ANA group $grp, served by $gw ($victim)"
+  # keep it away long enough to measure on the gateway that takes over
+  local dep=${victim#pod/}; dep=${dep%-*-*}
+  kubectl -n "$NS" scale deploy/rook-ceph-operator --replicas=0
+  kubectl -n "$NS" scale deploy/$dep --replicas=0
+  kubectl -n "$NS" wait --for=delete "$victim" --timeout=120s || true
+  sleep 20
+  gwmap $group | grep -E '"gw-id"|Availability|ana states' || true
+  cl "nvme list-subsys" | tee "$OUT/d-subsys-failover.txt"
+  r=($(measure fo-bw randrw 1M 30));    expect "D3 after failover read+write MiB/s" ${r[0]} 10 || fail=1
+  python3 -c 'import sys; sys.exit(0 if float(sys.argv[1])>1 else 1)' ${r[0]} || { log "D3: FAIL - no I/O after failover"; fail=1; }
+  r=($(measure fo-iops randrw 4k 30));  expect "D3 after failover read+write IOPS" ${r[1]} 1000 || fail=1
+  kubectl -n "$NS" scale deploy/$dep --replicas=1
+  kubectl -n "$NS" scale deploy/rook-ceph-operator --replicas=1
+  wait_converged $group $n 900 || { dump $cr $group; return 1; }
+  sleep 10
+  cl "nvme list-subsys" | tee "$OUT/d-subsys-failback.txt"
+  r=($(measure fb-bw randrw 1M 30));    expect "D3 after failback read+write MiB/s" ${r[0]} 10 || fail=1
+  r=($(measure fb-iops randrw 4k 30));  expect "D3 after failback read+write IOPS" ${r[1]} 1000 || fail=1
+
+  cl "nvme disconnect -n $sub" || true
+  kubectl -n "$NS" delete pod nvme-client --wait=false || true
+  [ $fail = 0 ] && log "D: PASS" || { log "D: FAIL"; dump $cr $group; return 1; }
+}
+
 for s in ${SCENARIOS:-A B C}; do
   case $s in
     A) scenario_a || result=1 ;;
     B) scenario_b || result=1 ;;
     C) scenario_c || result=1 ;;
+    D) scenario_d || result=1 ;;
   esac
   cleanup
 done

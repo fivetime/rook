@@ -83,7 +83,7 @@ jobs:
 
       - name: rollout scenarios
         env:
-          SCENARIOS: ${{ contains(github.ref_name, 'gateway-rollout') && 'A B' || contains(github.ref_name, 'gateway-auth') && 'C' || 'A B C' }}
+          SCENARIOS: ${{ contains(github.ref_name, 'qos') && 'D' || contains(github.ref_name, 'gateway-rollout') && 'A B' || contains(github.ref_name, 'gateway-auth') && 'C' || 'A B C' }}
         run: OUT=/tmp/nvmeof-rollout tests/scripts/fivetime-nvmeof-rollout-test.sh
 
       - name: upload samples
