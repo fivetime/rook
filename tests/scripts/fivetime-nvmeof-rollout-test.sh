@@ -344,7 +344,13 @@ scenario_d() {
   local cr=qos group=group-qos n=3 sub=nqn.2016-06.io.spdk:fivetime-qos pool=qospool img=qosimg
   local fail=0
   log "D: per-volume I/O limits"
-  sudo modprobe nvme_tcp || { log "D: FAIL - no nvme_tcp module on this runner"; return 1; }
+  if ! sudo modprobe nvme_tcp; then
+    # hosted runners ship the kernel without its extra modules
+    log "D: installing linux-modules-extra-$(uname -r)"
+    sudo apt-get update -qq >/dev/null
+    sudo apt-get install -y -qq "linux-modules-extra-$(uname -r)" >/dev/null || true
+    sudo modprobe nvme_tcp || { log "D: FAIL - no nvme_tcp module on this runner ($(uname -r))"; apt-cache search linux-modules-extra | grep "$(uname -r | cut -d- -f1,2)" | head -5; return 1; }
+  fi
   log "D: nvme_core multipath=$(cat /sys/module/nvme_core/parameters/multipath)"
   kubectl apply -f - <<YAML
 apiVersion: ceph.rook.io/v1
