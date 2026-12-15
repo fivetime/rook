@@ -286,9 +286,9 @@ func (r *ReconcileCephNVMeOFGateway) reconcile(request reconcile.Request) (recon
 
 	// The gateway stores OMAP state in the .nvmeof pool. Creating pods before that
 	// pool exists causes CrashLoopBackOff. Fail and retry until the pool is ready.
-	if err := r.ensureNVMeOFMetadataPoolReady(); err != nil {
+	if err := r.ensureNVMeOFMetadataPoolReady(gatewayPool(cephNVMeOFGateway)); err != nil {
 		return reconcile.Result{Requeue: true, RequeueAfter: 10 * time.Second}, *cephNVMeOFGateway,
-			errors.Wrapf(err, "waiting for nvmeof metadata pool %q to be ready before creating gateway deployments", nvmeofPoolName)
+			errors.Wrapf(err, "waiting for nvmeof metadata pool %q to be ready before creating gateway deployments", gatewayPool(cephNVMeOFGateway))
 	}
 
 	_, err = r.reconcileCreateCephNVMeOFGateway(cephNVMeOFGateway)
@@ -403,7 +403,7 @@ func (r *ReconcileCephNVMeOFGateway) downCephNVMeOFGateway(cephNVMeOFGateway *ce
 		daemonID := k8sutil.IndexToName(i)
 		name := instanceName(cephNVMeOFGateway, daemonID)
 
-		if err := r.deleteNVMeOFGateway(name, cephNVMeOFGateway.Spec.Group); err != nil {
+		if err := r.deleteNVMeOFGateway(name, gatewayPool(cephNVMeOFGateway), cephNVMeOFGateway.Spec.Group); err != nil {
 			return errors.Wrapf(err, "failed to delete nvme-gw %q from Ceph", name)
 		}
 
@@ -428,15 +428,23 @@ func (r *ReconcileCephNVMeOFGateway) deleteAllNVMeOFGateways(cephNVMeOFGateway *
 	for i := 0; i < cephNVMeOFGateway.Spec.Instances; i++ {
 		daemonID := k8sutil.IndexToName(i)
 		gwName := instanceName(cephNVMeOFGateway, daemonID)
-		if err := r.deleteNVMeOFGateway(gwName, cephNVMeOFGateway.Spec.Group); err != nil {
+		if err := r.deleteNVMeOFGateway(gwName, gatewayPool(cephNVMeOFGateway), cephNVMeOFGateway.Spec.Group); err != nil {
 			logger.Warningf("failed to delete nvme-gw %q during CR deletion, continuing: %v", gwName, err)
 		}
 	}
 }
 
-func (r *ReconcileCephNVMeOFGateway) deleteNVMeOFGateway(gatewayName, group string) error {
-	logger.Infof("deleting nvme-gw %q from pool %q group %q", gatewayName, nvmeofPoolName, group)
-	args := []string{"nvme-gw", "delete", gatewayName, nvmeofPoolName, group}
+// gatewayPool returns the pool where the gateways of a CR keep their state.
+func gatewayPool(nvmeof *cephv1.CephNVMeOFGateway) string {
+	if nvmeof.Spec.Pool != "" {
+		return nvmeof.Spec.Pool
+	}
+	return nvmeofPoolName
+}
+
+func (r *ReconcileCephNVMeOFGateway) deleteNVMeOFGateway(gatewayName, pool, group string) error {
+	logger.Infof("deleting nvme-gw %q from pool %q group %q", gatewayName, pool, group)
+	args := []string{"nvme-gw", "delete", gatewayName, pool, group}
 	cmd := cephclient.NewCephCommand(r.context, r.clusterInfo, args)
 	cmd.JsonOutput = false
 	_, err := cmd.Run()
@@ -564,7 +572,7 @@ func (r *ReconcileCephNVMeOFGateway) generateConfigMap(nvmeof *cephv1.CephNVMeOF
 	// Default to interrupt mode (true) when not explicitly set
 	interruptMode := nvmeof.Spec.InterruptMode == nil || *nvmeof.Spec.InterruptMode
 
-	configContent, err := getNVMeOFGatewayConfig(nvmeofPoolName, daemonName, podIP, anaGroup, hostNetwork, interruptMode, nvmeof.Spec.NVMeOFConfig)
+	configContent, err := getNVMeOFGatewayConfig(gatewayPool(nvmeof), daemonName, podIP, anaGroup, hostNetwork, interruptMode, nvmeof.Spec.NVMeOFConfig)
 	if err != nil {
 		return nil, errors.Wrap(err, "failed to generate nvmeof config")
 	}
@@ -631,18 +639,18 @@ func validateGateway(g *cephv1.CephNVMeOFGateway) error {
 // been fully initialized (application tag set) before gateway deployments are
 // created. Checking via Ceph commands is more reliable than CR status which may
 // lag behind the actual pool state.
-func (r *ReconcileCephNVMeOFGateway) ensureNVMeOFMetadataPoolReady() error {
-	_, err := cephclient.GetPoolDetails(r.context, r.clusterInfo, nvmeofPoolName)
+func (r *ReconcileCephNVMeOFGateway) ensureNVMeOFMetadataPoolReady(pool string) error {
+	_, err := cephclient.GetPoolDetails(r.context, r.clusterInfo, pool)
 	if err != nil {
-		return errors.Wrapf(err, "nvmeof metadata pool %q does not exist yet", nvmeofPoolName)
+		return errors.Wrapf(err, "nvmeof metadata pool %q does not exist yet", pool)
 	}
 
-	app, err := cephclient.GetPoolApplication(r.context, r.clusterInfo, nvmeofPoolName)
+	app, err := cephclient.GetPoolApplication(r.context, r.clusterInfo, pool)
 	if err != nil {
-		return errors.Wrapf(err, "failed to check application for nvmeof metadata pool %q", nvmeofPoolName)
+		return errors.Wrapf(err, "failed to check application for nvmeof metadata pool %q", pool)
 	}
 	if app == "" {
-		return errors.Errorf("nvmeof metadata pool %q exists but is not yet initialized (no application set)", nvmeofPoolName)
+		return errors.Errorf("nvmeof metadata pool %q exists but is not yet initialized (no application set)", pool)
 	}
 	return nil
 }

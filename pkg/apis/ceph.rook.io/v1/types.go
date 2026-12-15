@@ -4539,6 +4539,13 @@ type NVMeOFGatewaySpec struct {
 	// +kubebuilder:validation:MaxLength=1024
 	Image string `json:"image,omitempty"`
 
+	// Pool is the RADOS pool where the gateways keep their state. Defaults to
+	// ".nvmeof". Only for gateway groups that already keep their state in
+	// another pool: the state does not follow a change of this field.
+	// +optional
+	// +kubebuilder:validation:MinLength=1
+	Pool string `json:"pool,omitempty"`
+
 	// The number of active gateway instances
 	// +kubebuilder:validation:Minimum=1
 	Instances int `json:"instances"`

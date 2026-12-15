@@ -149,10 +149,10 @@ func checkRestarted(gwMap *nvmeofGatewayMap, gateways []string, target string) e
 }
 
 func (r *ReconcileCephNVMeOFGateway) getGatewayMap(nvmeof *cephv1.CephNVMeOFGateway) (*nvmeofGatewayMap, error) {
-	args := []string{"nvme-gw", "show", nvmeofPoolName, nvmeof.Spec.Group}
+	args := []string{"nvme-gw", "show", gatewayPool(nvmeof), nvmeof.Spec.Group}
 	buf, err := cephclient.NewCephCommand(r.context, r.clusterInfo, args).Run()
 	if err != nil {
-		return nil, errors.Wrapf(err, "failed to show nvme-gw map for pool %q group %q", nvmeofPoolName, nvmeof.Spec.Group)
+		return nil, errors.Wrapf(err, "failed to show nvme-gw map for pool %q group %q", gatewayPool(nvmeof), nvmeof.Spec.Group)
 	}
 	gwMap := &nvmeofGatewayMap{}
 	if err := json.Unmarshal(buf, gwMap); err != nil {

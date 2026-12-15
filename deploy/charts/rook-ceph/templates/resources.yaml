@@ -13242,6 +13242,13 @@ spec:
                         type: object
                       type: array
                   type: object
+                pool:
+                  description: |-
+                    Pool is the RADOS pool where the gateways keep their state. Defaults to
+                    ".nvmeof". Only for gateway groups that already keep their state in
+                    another pool: the state does not follow a change of this field.
+                  minLength: 1
+                  type: string
                 ports:
                   description: Ports configuration for the NVMe-oF gateway
                   properties:
