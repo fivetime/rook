@@ -142,6 +142,7 @@ jobs:
             test \"\$(sha256sum /usr/local/bin/rook | cut -d' ' -f1)\" = '${want}'
             test \"\$(id -u)\" = 2016
             grep -aq 'nvmeof gateways did not converge within' /usr/local/bin/rook
+            grep -aq 'SetClusterMembers' /usr/local/bin/rook
             rook version | grep -F '${{ steps.meta.outputs.version }}'
             test -x /usr/local/bin/toolbox.sh
             ceph --version
@@ -152,7 +153,10 @@ jobs:
         run: |
           set -eux
           docker push "${{ steps.meta.outputs.pinned }}"
-          docker push "${{ steps.meta.outputs.moving }}"
+          # The tag without a commit belongs to the branch that production follows.
+          if [ "${{ github.ref_name }}" = "v1.21.4-fivetime" ]; then
+            docker push "${{ steps.meta.outputs.moving }}"
+          fi
 
       - name: Summary
         if: always()
