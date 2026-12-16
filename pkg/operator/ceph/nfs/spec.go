@@ -30,6 +30,8 @@ import (
 	"github.com/rook/rook/pkg/util/log"
 	apps "k8s.io/api/apps/v1"
 	v1 "k8s.io/api/core/v1"
+	kerrors "k8s.io/apimachinery/pkg/api/errors"
+	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/util/intstr"
 	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
@@ -42,7 +44,103 @@ const (
 	ganeshaConfigVolume   = "ganesha-config"
 	ganeshaPid            = "/var/run/ganesha/ganesha.pid"
 	nfsGaneshaMetricsPort = 9587
+
+	clusterMembersContainerName = "cluster-members"
+	// Gives each Ganesha the addresses of all servers of the CephNFS for cluster QoS: when they
+	// change, when Ganesha has restarted (it has only itself in the list then, and a new name on
+	// the bus), and from time to time in any case.
+	clusterMembersScript = `last=""; owner=""; sent=0
+while true; do
+  ips=$( (getent ahosts "$MEMBERS_DNS" | awk '{print $1}'; echo "$POD_IP") | sort -u | paste -sd, -)
+  now=$(date +%s)
+  cur=$(dbus-send --system --print-reply --reply-timeout=5000 --dest=org.freedesktop.DBus /org/freedesktop/DBus org.freedesktop.DBus.GetNameOwner string:org.ganesha.nfsd 2>/dev/null | awk '/string/ {print $2}')
+  if [ -n "$cur" ] && { [ "$ips" != "$last" ] || [ "$cur" != "$owner" ] || [ $((now - sent)) -ge 30 ]; }; then
+    out=$(dbus-send --system --print-reply --reply-timeout=5000 --dest=org.ganesha.nfsd /org/ganesha/nfsd/admin org.ganesha.nfsd.admin.SetClusterMembers "array:string:$ips" 2>&1)
+    case "$out" in
+    *"boolean true"*) { [ "$ips" = "$last" ] && [ "$cur" = "$owner" ]; } || echo "cluster members: $ips"; last="$ips"; owner="$cur"; sent=$now ;;
+    *) echo "cluster members not set: $(echo "$out" | tr -s ' \n' ' ' | cut -c1-200)"; sleep 3 ;;
+    esac
+  fi
+  sleep 2
+done`
 )
+
+// clusterMembersServiceName is the headless service whose addresses are the pods of all servers
+// of the CephNFS.
+func clusterMembersServiceName(nfs *cephv1.CephNFS) string {
+	return instanceName(nfs, "members")
+}
+
+func (r *ReconcileCephNFS) generateClusterMembersService(nfs *cephv1.CephNFS) *v1.Service {
+	selector := map[string]string{
+		k8sutil.AppAttr:     AppName,
+		CephNFSNameLabelKey: nfs.Name,
+	}
+	return &v1.Service{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      clusterMembersServiceName(nfs),
+			Namespace: nfs.Namespace,
+			Labels:    selector,
+		},
+		Spec: v1.ServiceSpec{
+			ClusterIP: v1.ClusterIPNone,
+			// A server that is not ready yet takes part in the limits all the same.
+			PublishNotReadyAddresses: true,
+			Selector:                 selector,
+			Ports: []v1.ServicePort{
+				{
+					Name:       "cluster-qos",
+					Port:       nfs.Spec.Server.ClusterQoSPort,
+					TargetPort: intstr.FromInt(int(nfs.Spec.Server.ClusterQoSPort)),
+					Protocol:   v1.ProtocolTCP,
+				},
+			},
+		},
+	}
+}
+
+// reconcileClusterMembersService creates the headless service of cluster QoS, or removes it when
+// the CephNFS no longer has cluster QoS.
+func (r *ReconcileCephNFS) reconcileClusterMembersService(nfs *cephv1.CephNFS) error {
+	if nfs.Spec.Server.ClusterQoSPort == 0 {
+		err := r.context.Clientset.CoreV1().Services(nfs.Namespace).Delete(r.opManagerContext, clusterMembersServiceName(nfs), metav1.DeleteOptions{})
+		if err != nil && !kerrors.IsNotFound(err) {
+			return errors.Wrap(err, "failed to delete the cluster members service")
+		}
+		return nil
+	}
+
+	s := r.generateClusterMembersService(nfs)
+	if err := controllerutil.SetControllerReference(nfs, s, r.scheme); err != nil {
+		return errors.Wrapf(err, "failed to set owner reference to service %q", s.Name)
+	}
+	if _, err := k8sutil.CreateOrUpdateService(r.opManagerContext, r.context.Clientset, nfs.Namespace, s); err != nil {
+		return errors.Wrap(err, "failed to create or update the cluster members service")
+	}
+	return nil
+}
+
+func (r *ReconcileCephNFS) clusterMembersContainer(nfs *cephv1.CephNFS) v1.Container {
+	_, dbusMount := dbusVolumeAndMount()
+
+	return v1.Container{
+		Name:            clusterMembersContainerName,
+		Command:         []string{"bash", "-c", clusterMembersScript},
+		Image:           r.GetNFSImage(nfs),
+		ImagePullPolicy: r.GetNFSImagePullPolicy(nfs),
+		VolumeMounts:    []v1.VolumeMount{dbusMount},
+		Env: []v1.EnvVar{
+			{Name: "POD_IP", ValueFrom: &v1.EnvVarSource{FieldRef: &v1.ObjectFieldSelector{FieldPath: "status.podIP"}}},
+			{Name: "MEMBERS_DNS", Value: fmt.Sprintf("%s.%s.svc", clusterMembersServiceName(nfs), nfs.Namespace)},
+		},
+		// It runs getent and dbus-send every two seconds; the resources of the server are not for it.
+		Resources: v1.ResourceRequirements{
+			Requests: v1.ResourceList{v1.ResourceCPU: resource.MustParse("10m"), v1.ResourceMemory: resource.MustParse("16Mi")},
+			Limits:   v1.ResourceList{v1.ResourceMemory: resource.MustParse("64Mi")},
+		},
+		SecurityContext: controller.DefaultContainerSecurityContext(),
+	}
+}
 
 func (r *ReconcileCephNFS) generateCephNFSService(nfs *cephv1.CephNFS, cfg daemonConfig) *v1.Service {
 	labels := getLabels(nfs, cfg.ID, true)
@@ -174,6 +272,9 @@ func (r *ReconcileCephNFS) makeDeployment(nfs *cephv1.CephNFS, cfg daemonConfig)
 			},
 		},
 		Spec: podSpec,
+	}
+	if nfs.Spec.Server.ClusterQoSPort != 0 {
+		podTemplateSpec.Spec.Containers = append(podTemplateSpec.Spec.Containers, r.clusterMembersContainer(nfs))
 	}
 
 	if hostNetwork {

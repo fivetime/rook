@@ -117,7 +117,7 @@ NFS_CORE_PARAM {
 	Enable_RQUOTA = false;
 	Protocols = 4;
 	allow_set_io_flusher_fail = true;
-	NFS_Port = ` + fmt.Sprintf("%d", port) + `;
+	NFS_Port = ` + fmt.Sprintf("%d", port) + `;` + ganeshaClusterQoSLines(n) + `
 }
 
 MDCACHE {
@@ -130,8 +130,8 @@ EXPORT_DEFAULTS {
 
 NFSv4 {
 	Delegations = false;
-	RecoveryBackend = "rados_cluster";
-	Minor_Versions = 1, 2;` + ganeshaCopyOffloadLine(n) + `
+	RecoveryBackend = "` + ganeshaRecoveryBackend(n) + `";
+	Minor_Versions = 1, 2;` + ganeshaCopyOffloadLine(n) + ganeshaServerIdentityLines(n, nodeID) + `
 }
 
 RADOS_KV {
@@ -163,6 +163,36 @@ func ganeshaCopyOffloadLine(n *cephv1.CephNFS) string {
 		return ""
 	}
 	return fmt.Sprintf("\n\tCopy_Offload = %t;", *n.Spec.Server.CopyOffload)
+}
+
+// ganeshaRecoveryBackend returns the recovery backend of the NFSv4 block: one grace period for
+// all servers, or with PerServerRecovery one for each server.
+func ganeshaRecoveryBackend(n *cephv1.CephNFS) string {
+	if n.Spec.Server.PerServerRecovery {
+		return "rados_ng"
+	}
+	return "rados_cluster"
+}
+
+// ganeshaServerIdentityLines returns the Server_Scope and Server_Owner lines of the NFSv4 block
+// for PerServerRecovery. Ganesha takes both from the hostname by default, and all pods of a
+// CephNFS have the same hostname: clients would take the servers for one server with several
+// addresses. The node ID is different for each server and stays when its pod is replaced.
+func ganeshaServerIdentityLines(n *cephv1.CephNFS, nodeID string) string {
+	if !n.Spec.Server.PerServerRecovery {
+		return ""
+	}
+	return fmt.Sprintf("\n\tServer_Scope = \"%s\";\n\tServer_Owner = \"%s\";", nodeID, nodeID)
+}
+
+// ganeshaClusterQoSLines returns the cluster QoS lines of the NFS_CORE_PARAM block. Ganesha does
+// not let a server join a cluster later, so each server starts as a cluster of itself: an address
+// of its own, which it takes off the list of the others. The sidecar gives it the real list.
+func ganeshaClusterQoSLines(n *cephv1.CephNFS) string {
+	if n.Spec.Server.ClusterQoSPort == 0 {
+		return ""
+	}
+	return fmt.Sprintf("\n\tCqos_Port = %d;\n\tCluster_Members = 127.0.0.1;", n.Spec.Server.ClusterQoSPort)
 }
 
 func ganeshaKrbConfigBlock(kerberosSpec *cephv1.KerberosSpec) string {

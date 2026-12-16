@@ -17,6 +17,7 @@ limitations under the License.
 package nfs
 
 import (
+	"context"
 	"testing"
 
 	cephv1 "github.com/rook/rook/pkg/apis/ceph.rook.io/v1"
@@ -32,6 +33,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	v1 "k8s.io/api/core/v1"
+	kerrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
@@ -646,4 +648,98 @@ func TestGetGaneshaConfigCopyOffload(t *testing.T) {
 	nfs.Spec.Server.CopyOffload = &on
 	cfg = getGaneshaConfig(nfs, cephver.Squid, "a")
 	assert.Contains(t, cfg, "Minor_Versions = 1, 2;\n\tCopy_Offload = true;\n}")
+}
+
+func TestGetGaneshaConfigPerServerRecovery(t *testing.T) {
+	nfs := &cephv1.CephNFS{
+		ObjectMeta: metav1.ObjectMeta{Name: "my-nfs", Namespace: "rook-ceph"},
+		Spec: cephv1.NFSGaneshaSpec{
+			RADOS:  cephv1.GaneshaRADOSSpec{Pool: ".nfs", Namespace: "my-nfs"},
+			Server: cephv1.GaneshaServerSpec{Active: 2},
+		},
+	}
+
+	cfg := getGaneshaConfig(nfs, cephver.Squid, "a")
+	assert.Contains(t, cfg, `RecoveryBackend = "rados_cluster";`)
+	assert.NotContains(t, cfg, "Server_Scope")
+	assert.NotContains(t, cfg, "Server_Owner")
+	assert.NotContains(t, cfg, "Cqos_Port")
+	assert.NotContains(t, cfg, "Cluster_Members")
+
+	nfs.Spec.Server.PerServerRecovery = true
+	a := getGaneshaConfig(nfs, cephver.Squid, "a")
+	assert.Contains(t, a, `RecoveryBackend = "rados_ng";`)
+	assert.Contains(t, a, "Minor_Versions = 1, 2;\n\tServer_Scope = \"my-nfs.a\";\n\tServer_Owner = \"my-nfs.a\";\n}")
+	// each server is a server of its own to the clients
+	b := getGaneshaConfig(nfs, cephver.Squid, "b")
+	assert.Contains(t, b, "Server_Scope = \"my-nfs.b\";\n\tServer_Owner = \"my-nfs.b\";")
+	assert.NotContains(t, b, "my-nfs.a")
+
+	// with the other line of the same block
+	off := false
+	nfs.Spec.Server.CopyOffload = &off
+	a = getGaneshaConfig(nfs, cephver.Squid, "a")
+	assert.Contains(t, a, "Minor_Versions = 1, 2;\n\tCopy_Offload = false;\n\tServer_Scope = \"my-nfs.a\";")
+}
+
+func TestClusterQoS(t *testing.T) {
+	nfs := &cephv1.CephNFS{
+		ObjectMeta: metav1.ObjectMeta{Name: "my-nfs", Namespace: "rook-ceph-test-ns"},
+		Spec: cephv1.NFSGaneshaSpec{
+			RADOS:  cephv1.GaneshaRADOSSpec{Pool: ".nfs", Namespace: "my-nfs"},
+			Server: cephv1.GaneshaServerSpec{Active: 2},
+		},
+	}
+	r, cfg := newDeploymentSpecTest(t)
+	r.opManagerContext = context.TODO()
+	services := r.context.Clientset.CoreV1().Services(nfs.Namespace)
+
+	// off: no lines in the config, no sidecar, no service
+	assert.NotContains(t, getGaneshaConfig(nfs, cephver.Squid, "a"), "Cqos_Port")
+	d, err := r.makeDeployment(nfs, cfg)
+	require.NoError(t, err)
+	assert.Len(t, d.Spec.Template.Spec.Containers, 2)
+	require.NoError(t, r.reconcileClusterMembersService(nfs))
+	_, err = services.Get(context.TODO(), "rook-ceph-nfs-my-nfs-members", metav1.GetOptions{})
+	assert.True(t, kerrors.IsNotFound(err))
+
+	nfs.Spec.Server.ClusterQoSPort = 18189
+	assert.Contains(t, getGaneshaConfig(nfs, cephver.Squid, "a"),
+		"NFS_Port = 2049;\n\tCqos_Port = 18189;\n\tCluster_Members = 127.0.0.1;\n}")
+
+	d, err = r.makeDeployment(nfs, cfg)
+	require.NoError(t, err)
+	require.Len(t, d.Spec.Template.Spec.Containers, 3)
+	sidecar := d.Spec.Template.Spec.Containers[2]
+	assert.Equal(t, "cluster-members", sidecar.Name)
+	assert.Equal(t, "quay.io/ceph/ceph:v19", sidecar.Image)
+	assert.Contains(t, sidecar.Command[2], "SetClusterMembers")
+	env := map[string]v1.EnvVar{}
+	for _, e := range sidecar.Env {
+		env[e.Name] = e
+	}
+	assert.Equal(t, "rook-ceph-nfs-my-nfs-members.rook-ceph-test-ns.svc", env["MEMBERS_DNS"].Value)
+	assert.Equal(t, "status.podIP", env["POD_IP"].ValueFrom.FieldRef.FieldPath)
+	// it talks to Ganesha over the bus of the pod
+	require.Len(t, sidecar.VolumeMounts, 1)
+	assert.Equal(t, "/run/dbus", sidecar.VolumeMounts[0].MountPath)
+	optest.NewPodSpecTester(t, &d.Spec.Template.Spec).AssertVolumesAndMountsMatch()
+
+	require.NoError(t, r.reconcileClusterMembersService(nfs))
+	svc, err := services.Get(context.TODO(), "rook-ceph-nfs-my-nfs-members", metav1.GetOptions{})
+	require.NoError(t, err)
+	assert.Equal(t, v1.ClusterIPNone, svc.Spec.ClusterIP)
+	assert.True(t, svc.Spec.PublishNotReadyAddresses)
+	assert.Equal(t, int32(18189), svc.Spec.Ports[0].Port)
+	// the pods of all servers of this CephNFS, and of no other
+	assert.Equal(t, map[string]string{"app": "rook-ceph-nfs", "ceph_nfs": "my-nfs"}, svc.Spec.Selector)
+	for k, v := range svc.Spec.Selector {
+		assert.Equal(t, v, d.Spec.Template.Labels[k])
+	}
+
+	// and off again
+	nfs.Spec.Server.ClusterQoSPort = 0
+	require.NoError(t, r.reconcileClusterMembersService(nfs))
+	_, err = services.Get(context.TODO(), "rook-ceph-nfs-my-nfs-members", metav1.GetOptions{})
+	assert.True(t, kerrors.IsNotFound(err))
 }

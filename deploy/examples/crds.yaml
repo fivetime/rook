@@ -11584,6 +11584,17 @@ spec:
                       nullable: true
                       type: object
                       x-kubernetes-preserve-unknown-fields: true
+                    clusterQoSPort:
+                      description: |-
+                        ClusterQoSPort is the port on which the servers tell each other how much of the rate limit
+                        of an export each of them has used, so that the limit holds for all servers together
+                        (Cqos_Port and Cluster_Members in NFS_CORE_PARAM). A sidecar keeps the list of servers of
+                        each Ganesha current. Ganesha must be built with cluster QoS.
+                        If not set, each server applies the rate limits on its own.
+                      format: int32
+                      maximum: 65535
+                      minimum: 1
+                      type: integer
                     copyOffload:
                       description: |-
                         CopyOffload sets Copy_Offload in the NFSv4 block of the Ganesha config: whether the server
@@ -11792,6 +11803,16 @@ spec:
                     logLevel:
                       description: LogLevel sets logging level
                       type: string
+                    perServerRecovery:
+                      description: |-
+                        PerServerRecovery makes each server recover the state of its own NFSv4 clients only (the
+                        rados_ng recovery backend of Ganesha), so that a server that restarts does not put the
+                        other servers into a grace period. Each server also gets a Server_Scope and a Server_Owner
+                        of its own, which stay the same when its pod is replaced. A client can reclaim its state
+                        only from the server that had it: give every server an address of its own that does not
+                        change, and do not put the servers behind one load balanced address.
+                        If not set, all servers share one grace period (rados_cluster).
+                      type: boolean
                     placement:
                       nullable: true
                       properties:

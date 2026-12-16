@@ -111,6 +111,20 @@ The `server` spec sets configuration for Rook-created NFS-Ganesha server pods.
     server performs NFSv4.2 `COPY` itself. Server-side copies are not subject to Ganesha's QoS limits;
     set it to `false` when exports are rate limited, and clients then copy through `READ` and `WRITE`.
     If not set, Ganesha's default applies (enabled).
+* `perServerRecovery`: Each server recovers the state of its own NFSv4 clients only (the `rados_ng`
+    recovery backend), so a server that restarts does not put the other servers into a grace
+    period. Each server also gets a `Server_Scope` and a `Server_Owner` of its own that stay the same
+    when its pod is replaced. A client can reclaim its opens and locks only from the server that had
+    them: give every server an address of its own that does not change, for example a LoadBalancer
+    Service per server that selects the pods by the `ceph_nfs` and `instance` labels, and do not put
+    the servers behind one load balanced address. If not set, all servers share one grace period
+    (`rados_cluster`).
+* `clusterQoSPort`: The port on which the servers tell each other how much of the rate limit of an
+    export each of them has used, so that the limit holds for all servers together (`Cqos_Port` and
+    `Cluster_Members` in `NFS_CORE_PARAM`). A `cluster-members` sidecar gives each Ganesha the pod
+    addresses of all servers of the CephNFS, which it reads from the headless Service
+    `rook-ceph-nfs-<name>-members`. The Ganesha image must be built with cluster QoS. If not set,
+    each server applies the rate limits on its own.
 
 ### Security
 

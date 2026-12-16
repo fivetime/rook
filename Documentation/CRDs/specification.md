@@ -8551,6 +8551,40 @@ If not set, Ganesha&rsquo;s default applies (enabled).</p>
 </tr>
 <tr>
 <td>
+<code>perServerRecovery</code><br/>
+<em>
+bool
+</em>
+</td>
+<td>
+<em>(Optional)</em>
+<p>PerServerRecovery makes each server recover the state of its own NFSv4 clients only (the
+rados_ng recovery backend of Ganesha), so that a server that restarts does not put the
+other servers into a grace period. Each server also gets a Server_Scope and a Server_Owner
+of its own, which stay the same when its pod is replaced. A client can reclaim its state
+only from the server that had it: give every server an address of its own that does not
+change, and do not put the servers behind one load balanced address.
+If not set, all servers share one grace period (rados_cluster).</p>
+</td>
+</tr>
+<tr>
+<td>
+<code>clusterQoSPort</code><br/>
+<em>
+int32
+</em>
+</td>
+<td>
+<em>(Optional)</em>
+<p>ClusterQoSPort is the port on which the servers tell each other how much of the rate limit
+of an export each of them has used, so that the limit holds for all servers together
+(Cqos_Port and Cluster_Members in NFS_CORE_PARAM). A sidecar keeps the list of servers of
+each Ganesha current. Ganesha must be built with cluster QoS.
+If not set, each server applies the rate limits on its own.</p>
+</td>
+</tr>
+<tr>
+<td>
 <code>livenessProbe</code><br/>
 <em>
 <a href="#ceph.rook.io/v1.ProbeSpec">

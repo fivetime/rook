@@ -62,6 +62,10 @@ func (r *ReconcileCephNFS) upCephNFS(n *cephv1.CephNFS) error {
 		return errors.Wrap(err, "failed to check for NFS daemons to skip reconcile")
 	}
 
+	if err := r.reconcileClusterMembersService(n); err != nil {
+		return err
+	}
+
 	for i := 0; i < n.Spec.Server.Active; i++ {
 		id := k8sutil.IndexToName(i)
 
