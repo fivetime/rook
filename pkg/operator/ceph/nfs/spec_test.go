@@ -698,7 +698,10 @@ func TestClusterQoS(t *testing.T) {
 	assert.NotContains(t, getGaneshaConfig(nfs, cephver.Squid, "a"), "Cqos_Port")
 	d, err := r.makeDeployment(nfs, cfg)
 	require.NoError(t, err)
-	assert.Len(t, d.Spec.Template.Spec.Containers, 2)
+	require.Len(t, d.Spec.Template.Spec.Containers, 2)
+	// the pods of a CephNFS without it stay as they are
+	assert.Equal(t, "nfs-ganesha", d.Spec.Template.Spec.Containers[0].Name)
+	assert.Nil(t, d.Spec.Template.Spec.Containers[1].Lifecycle)
 	require.NoError(t, r.reconcileClusterMembersService(nfs))
 	_, err = services.Get(context.TODO(), "rook-ceph-nfs-my-nfs-members", metav1.GetOptions{})
 	assert.True(t, kerrors.IsNotFound(err))
@@ -710,6 +713,12 @@ func TestClusterQoS(t *testing.T) {
 	d, err = r.makeDeployment(nfs, cfg)
 	require.NoError(t, err)
 	require.Len(t, d.Spec.Template.Spec.Containers, 3)
+	// Ganesha connects to D-Bus only once: the bus has to answer before Ganesha is started
+	dbus := d.Spec.Template.Spec.Containers[0]
+	assert.Equal(t, "dbus-daemon", dbus.Name)
+	require.NotNil(t, dbus.Lifecycle)
+	assert.Contains(t, dbus.Lifecycle.PostStart.Exec.Command[2], "org.freedesktop.DBus.GetId")
+	assert.Equal(t, "nfs-ganesha", d.Spec.Template.Spec.Containers[1].Name)
 	sidecar := d.Spec.Template.Spec.Containers[2]
 	assert.Equal(t, "cluster-members", sidecar.Name)
 	assert.Equal(t, "quay.io/ceph/ceph:v19", sidecar.Image)

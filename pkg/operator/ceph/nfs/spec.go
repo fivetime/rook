@@ -45,6 +45,14 @@ const (
 	ganeshaPid            = "/var/run/ganesha/ganesha.pid"
 	nfsGaneshaMetricsPort = 9587
 
+	dbusContainerName = "dbus-daemon"
+
+	waitForDbusScript = `for i in $(seq 120); do
+  dbus-send --system --print-reply --reply-timeout=1000 --dest=org.freedesktop.DBus / org.freedesktop.DBus.GetId >/dev/null 2>&1 && exit 0
+  sleep 0.5
+done
+echo "dbus-daemon does not answer"; exit 1`
+
 	clusterMembersContainerName = "cluster-members"
 	// Gives each Ganesha the addresses of all servers of the CephNFS for cluster QoS: when they
 	// change, when Ganesha has restarted (it has only itself in the list then, and a new name on
@@ -274,6 +282,7 @@ func (r *ReconcileCephNFS) makeDeployment(nfs *cephv1.CephNFS, cfg daemonConfig)
 		Spec: podSpec,
 	}
 	if nfs.Spec.Server.ClusterQoSPort != 0 {
+		waitForDbusBeforeGanesha(&podTemplateSpec.Spec)
 		podTemplateSpec.Spec.Containers = append(podTemplateSpec.Spec.Containers, r.clusterMembersContainer(nfs))
 	}
 
@@ -376,7 +385,7 @@ func (r *ReconcileCephNFS) dbusContainer(nfs *cephv1.CephNFS) v1.Container {
 	dbusUID := int64(81)
 
 	return v1.Container{
-		Name: "dbus-daemon",
+		Name: dbusContainerName,
 		Command: []string{
 			"dbus-daemon",
 		},
@@ -397,6 +406,26 @@ func (r *ReconcileCephNFS) dbusContainer(nfs *cephv1.CephNFS) v1.Container {
 			RunAsUser: &dbusUID,
 		},
 	}
+}
+
+// waitForDbusBeforeGanesha puts the dbus sidecar first and holds the start of the other containers
+// until it answers. NFS-Ganesha connects to D-Bus once, when it starts, and runs without it for
+// good if that fails; the cluster members could then never be set and every server would give out
+// the whole limit. The kubelet starts the containers in their order, each one after the
+// postStart hook of the one before it has returned.
+func waitForDbusBeforeGanesha(podSpec *v1.PodSpec) {
+	dbus, others := []v1.Container{}, []v1.Container{}
+	for _, c := range podSpec.Containers {
+		if c.Name == dbusContainerName {
+			c.Lifecycle = &v1.Lifecycle{PostStart: &v1.LifecycleHandler{
+				Exec: &v1.ExecAction{Command: []string{"bash", "-c", waitForDbusScript}},
+			}}
+			dbus = append(dbus, c)
+			continue
+		}
+		others = append(others, c)
+	}
+	podSpec.Containers = append(dbus, others...)
 }
 
 func (r *ReconcileCephNFS) GetNFSImage(nfs *cephv1.CephNFS) string {
