@@ -306,6 +306,14 @@ func (r *ReconcileCephNFS) makeDeployment(nfs *cephv1.CephNFS, cfg daemonConfig)
 		},
 		Template: podTemplateSpec,
 		Replicas: &replicas,
+		// A server has one identity: one node ID in the recovery database and one CephFS
+		// session. A second pod with the same identity takes the session away from the first,
+		// which then fails every request it still receives. Stop the old pod before starting
+		// the new one. This also makes the operator wait for the new pod before it updates the
+		// next server, since no ready pod remains until then.
+		Strategy: apps.DeploymentStrategy{
+			Type: apps.RecreateDeploymentStrategyType,
+		},
 	}
 
 	return deployment, nil

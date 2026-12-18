@@ -32,6 +32,7 @@ import (
 	exectest "github.com/rook/rook/pkg/util/exec/test"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	apps "k8s.io/api/apps/v1"
 	v1 "k8s.io/api/core/v1"
 	kerrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/resource"
@@ -624,6 +625,18 @@ func TestDeploymentConfigOverrides(t *testing.T) {
 	assert.True(t, overrideMount.ReadOnly)
 	assert.NotEqual(t, cephclient.DefaultConfigDir, overrideMount.MountPath)
 	optest.NewPodSpecTester(t, &d.Spec.Template.Spec).AssertVolumesAndMountsMatch()
+}
+
+// A Ganesha server keeps one identity in the recovery database and one CephFS
+// session, so the old pod must be gone before the new one starts.
+func TestDeploymentStopsOldPodFirst(t *testing.T) {
+	r, cfg := newDeploymentSpecTest(t)
+	nfs := baseCephNFS("my-nfs", "rook-ceph-test-ns")
+
+	d, err := r.makeDeployment(nfs, cfg)
+	require.NoError(t, err)
+	assert.Equal(t, apps.RecreateDeploymentStrategyType, d.Spec.Strategy.Type)
+	assert.Nil(t, d.Spec.Strategy.RollingUpdate)
 }
 
 func TestGetGaneshaConfigCopyOffload(t *testing.T) {
