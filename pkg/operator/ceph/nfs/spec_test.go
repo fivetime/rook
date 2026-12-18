@@ -18,7 +18,15 @@ package nfs
 
 import (
 	"context"
+	"fmt"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"syscall"
 	"testing"
+	"time"
 
 	cephv1 "github.com/rook/rook/pkg/apis/ceph.rook.io/v1"
 	rookclient "github.com/rook/rook/pkg/client/clientset/versioned/fake"
@@ -637,6 +645,43 @@ func TestDeploymentStopsOldPodFirst(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, apps.RecreateDeploymentStrategyType, d.Spec.Strategy.Type)
 	assert.Nil(t, d.Spec.Strategy.RollingUpdate)
+}
+
+// The cluster members sidecar must stop when it is asked to: the pod is gone only when its last
+// container is, and the next pod of the server waits for that. The script runs here as it does
+// in a container, as the first process of a PID namespace, which gets only the signals it handles.
+func TestClusterMembersScriptStopsOnSignal(t *testing.T) {
+	ns := []string{"--pid", "--fork", "--kill-child"}
+	if os.Geteuid() != 0 {
+		ns = append([]string{"--user", "--map-root-user"}, ns...)
+	}
+	if err := exec.Command("unshare", append(ns, "bash", "-c", "true")...).Run(); err != nil {
+		t.Skipf("cannot start bash in a new PID namespace: %v", err)
+	}
+	bin := t.TempDir()
+	for _, name := range []string{"getent", "dbus-send"} {
+		require.NoError(t, os.WriteFile(filepath.Join(bin, name), []byte("#!/bin/sh\nexit 0\n"), 0o700)) //nolint:gosec // stubs that the test runs
+	}
+	cmd := exec.Command("unshare", append(ns, "bash", "-c", clusterMembersScript)...) //nolint:gosec // fixed arguments
+	cmd.Env = []string{"PATH=" + bin + ":" + os.Getenv("PATH"), "POD_IP=192.0.2.1", "MEMBERS_DNS=members.invalid"}
+	require.NoError(t, cmd.Start())
+	done := make(chan error, 1)
+	go func() { done <- cmd.Wait() }()
+	defer func() { _ = cmd.Process.Kill() }()
+
+	// unshare stays in the old namespace; its only child is the shell.
+	time.Sleep(time.Second)
+	children, err := os.ReadFile(fmt.Sprintf("/proc/%d/task/%d/children", cmd.Process.Pid, cmd.Process.Pid))
+	require.NoError(t, err)
+	shell, err := strconv.Atoi(strings.TrimSpace(string(children)))
+	require.NoError(t, err, "children of unshare: %q", children)
+	require.NoError(t, syscall.Kill(shell, syscall.SIGTERM))
+	select {
+	case err := <-done:
+		assert.NoError(t, err)
+	case <-time.After(3 * time.Second):
+		t.Fatal("the script was still running three seconds after SIGTERM")
+	}
 }
 
 func TestGetGaneshaConfigCopyOffload(t *testing.T) {

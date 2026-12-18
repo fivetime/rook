@@ -57,7 +57,12 @@ echo "dbus-daemon does not answer"; exit 1`
 	// Gives each Ganesha the addresses of all servers of the CephNFS for cluster QoS: when they
 	// change, when Ganesha has restarted (it has only itself in the list then, and a new name on
 	// the bus), and from time to time in any case.
-	clusterMembersScript = `last=""; owner=""; sent=0
+	// The shell is the first process of the container, and the kernel hands such a process
+	// only the signals it has asked for. Without the trap the container outlives Ganesha by the
+	// whole termination grace period, and the next pod of the server cannot start until then.
+	// The sleeps run in the background so that the trap is not held up by them.
+	clusterMembersScript = `trap 'exit 0' TERM INT
+last=""; owner=""; sent=0
 while true; do
   ips=$( (getent ahosts "$MEMBERS_DNS" | awk '{print $1}'; echo "$POD_IP") | sort -u | paste -sd, -)
   now=$(date +%s)
@@ -66,10 +71,10 @@ while true; do
     out=$(dbus-send --system --print-reply --reply-timeout=5000 --dest=org.ganesha.nfsd /org/ganesha/nfsd/admin org.ganesha.nfsd.admin.SetClusterMembers "array:string:$ips" 2>&1)
     case "$out" in
     *"boolean true"*) { [ "$ips" = "$last" ] && [ "$cur" = "$owner" ]; } || echo "cluster members: $ips"; last="$ips"; owner="$cur"; sent=$now ;;
-    *) echo "cluster members not set: $(echo "$out" | tr -s ' \n' ' ' | cut -c1-200)"; sleep 3 ;;
+    *) echo "cluster members not set: $(echo "$out" | tr -s ' \n' ' ' | cut -c1-200)"; sleep 3 & wait $! ;;
     esac
   fi
-  sleep 2
+  sleep 2 & wait $!
 done`
 )
 
